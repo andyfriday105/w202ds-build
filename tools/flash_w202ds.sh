@@ -1,11 +1,12 @@
 #!/usr/bin/env sh
-# W202DS fastboot flash helper (partition-image bundle) — SAFE版：
-# 打印 镜像->分区 映射、校验、二次确认、失败回滚提示。按需修改目标 by-name 标签。
-# 用法:
-#   IMAGES=./images BOOT_LABEL=boot_b ROOTFS_LABEL=userdata sh flash_w202ds.sh --dry-run   # 只预览
-#   ... sh flash_w202ds.sh          # 交互确认后刷写
-#   ... sh flash_w202ds.sh -y       # 免交互（脚本/批量）
-#   EXTRA="rootfs_a:rootfs.ext4 dtb:something.img" sh flash_w202ds.sh  # 额外映射(label:文件)
+# W202DS fastboot flash helper (partition-image bundle) - SAFE version.
+# Prints image->partition mapping, verifies SHA256, asks for confirmation,
+# and prints rollback guidance on failure.
+# Usage:
+#   IMAGES=./images BOOT_LABEL=boot_b ROOTFS_LABEL=userdata sh flash_w202ds.sh --dry-run
+#   IMAGES=./images BOOT_LABEL=boot_b ROOTFS_LABEL=userdata sh flash_w202ds.sh
+#   sh flash_w202ds.sh -y            # no prompt
+#   EXTRA="label:file label:file" sh flash_w202ds.sh   # extra image mappings
 set -eu
 IMAGES=${IMAGES:-./images}
 BOOT_LABEL=${BOOT_LABEL:-boot_b}
@@ -14,7 +15,7 @@ EXTRA=${EXTRA:-}
 DRY=0; ASSUME=0
 for a in "$@"; do case "$a" in
   --dry-run) DRY=1;; -y|--yes) ASSUME=1;; -h|--help) sed -n '2,12p' "$0"; exit 0;;
-  *) echo "unknown arg: $a" >&2; exit 2;; esac; done
+  *) echo "Unknown arg: $a" >&2; exit 2;; esac; done
 log(){ printf '%s\n' "$*"; }
 die(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -30,7 +31,7 @@ log "-- required image check"
 [ -f "$IMAGES/uboot-b-uefi.img" ] || die "missing $IMAGES/uboot-b-uefi.img"
 [ -f "$IMAGES/rootfs.ext4" ] || die "missing $IMAGES/rootfs.ext4"
 
-log "-- integrity (SHA256SUMS.txt)"
+log "-- integrity check (SHA256SUMS.txt)"
 if [ -f SHA256SUMS.txt ]; then (sha256sum -c SHA256SUMS.txt) || die "checksum failed"; else log "  WARN: no SHA256SUMS.txt (skipped)"; fi
 
 if [ "$DRY" = 1 ]; then log "-- dry-run: nothing flashed. Set BOOT_LABEL/ROOTFS_LABEL then run without --dry-run."; exit 0; fi
@@ -50,15 +51,14 @@ for pair in $EXTRA; do [ "$fail" = 0 ] && { doflash "${pair%%:*}" "$IMAGES/${pai
 
 if [ "$fail" = 0 ]; then
   log ""
-  log "-- ALL FLASHES OK. Reboot with: fastboot reboot"
-  log "   A/B 设备：请勿刷 boot_a，保留 A 槽作兜底。"
-  log "   首次验证建议先只刷 boot_b + rootfs，确认能起再动其它分区。"
+  log "-- ALL FLASHES OK. Reboot: fastboot reboot"
+  log "   A/B device: do NOT flash boot_a (keep slot A fallback). First test boot_b + rootfs only."
 else
   log ""
-  log "!! FLASH FAILED — 回滚建议："
-  log "   1) 不要反复重启进入可能损坏的目标槽；"
-  log "   2) A/B 设备从 A 槽启动兜底（勿刷 boot_a）；"
-  log "   3) 回刷整机原厂 boot/rootfs（官方固件）；或"
-  log "   4) 进 EDL(Unisoc BootROM) 用 spd_dump/ResearchDownload 恢复（见 tools/ 里脚本/说明）。"
+  log "!! FLASH FAILED -- rollback guidance:"
+  log "   1) Do not reboot repeatedly into the possibly-bad slot;"
+  log "   2) A/B device: boot from slot A as fallback (do NOT flash boot_a);"
+  log "   3) Re-flash stock boot/rootfs from official firmware; OR"
+  log "   4) Recover via EDL (Unisoc BootROM) using spd_dump/ResearchDownload."
   exit 1
 fi
