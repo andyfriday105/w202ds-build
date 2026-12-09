@@ -863,6 +863,7 @@ jobs:
           for pat in uboot-b-uefi.img w202ds.fd ramboot.img; do f=$(find arts -type f -name "$pat" | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true; done
           f=$(find arts -type f -name '*.cpio.lz4' | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true
           cp tools/flash_w202ds.sh bundle/ 2>/dev/null || true
+          cp tools/flash_w202ds.bat bundle/ 2>/dev/null || true
           cp tools/README_flash.md bundle/ 2>/dev/null || true
           ( cd bundle && find . -type f ! -name SHA256SUMS.txt -print0 | xargs -0 sha256sum > SHA256SUMS.txt )
           zip -r w202ds-flash-bundle.zip bundle
