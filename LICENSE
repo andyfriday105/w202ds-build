@@ -1,0 +1,16 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+SPDX-License-Identifier: GPL-2.0-only
+
+This project is distributed under the terms of the GNU General Public License,
+version 2 (GPL-2.0-only). The full license text is available at:
+  https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+Unless required by applicable law or agreed to in writing, software distributed
+under this license is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS of any kind, either express or implied. See the GNU General Public
+License for the specific language governing permissions and limitations.
+
+Note: bundled/derived upstream components (e.g. the Linux kernel, EDK II) carry
+their own licenses; see NOTICE.
