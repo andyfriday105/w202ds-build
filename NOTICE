@@ -1,0 +1,18 @@
+# Attribution / Third-party notices
+
+This build pipeline composes and builds the following open components:
+
+- **reimuks** — https://github.com/Yeamika/reimuks (GPL-2.0). Board/kernel/boot
+  composition, boot firmware (UEFI/EFI/initramfs) and userspace overlays.
+- **w202ds-linux** — https://github.com/Yeamika/w202ds-linux (GPL-2.0). Linux
+  kernel, device tree, board drivers/modules and firmware support.
+- **EDK II / edk2-ums9620 / pj4edk2** — UEFI firmware, PocketJS runtime.
+- **Debian** — https://www.debian.org (various licenses) as the rootfs base.
+- **proot / qemu-user** — used only in CI smoke tests (GPLv2 / other).
+
+The workflow clones these upstream projects at pinned versions (see
+`versions.lock`). Their sources are not vendored here; license terms and
+copyright belong to their respective authors.
+
+Private/device-specific blobs (modem firmware/NV, audio DSP, supplied U-Boot)
+are **NOT** included and must be provided by the user.
