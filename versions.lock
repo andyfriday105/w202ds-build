@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "recorded_at": "2026-12-09",
+  "description": "Pinned upstream versions used by the public build. Bump deliberately; keep builds reproducible.",
+  "upstream": {
+    "reimuks":      { "repo": "https://github.com/Yeamika/reimuks",      "ref": "b4b2d26e27322440425821bc52db46013c30fd40" },
+    "w202ds-linux": { "repo": "https://github.com/Yeamika/w202ds-linux", "branch_kernel": "6.18.35", "ref_kernel": "7e879e926da05202c61d4b57534fb006e0000381", "branch_boot": "boot", "ref_boot": "2510e7390d336ab4e02211e53f008dfa2bb2f5e4" }
+  },
+  "distribution": { "id": "debian/trixie", "architecture": "arm64" },
+  "notes": "Workflow env REIMUKS_REF / W202DS_LINUX_REF mirror these pins."
+}
