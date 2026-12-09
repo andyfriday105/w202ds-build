@@ -22,6 +22,9 @@ and `assets/README.md`).
    - Plain push (no tag) builds the kernel.
 4. Download artifacts from the run (rootfs tar.gz, kernel, boot/initramfs, `versions.txt`).
 
+## 相关文档
+- [W202DS 解 BL 步骤（Windows 10 手册）](docs/w202ds-bl-unlock-windows10.md) — 解bl步骤
+
 ## Design
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Highlights:
