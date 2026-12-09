@@ -39,11 +39,17 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Highlights:
 ## Status & scope
 
 - Builds produce component artifacts; **flashing on real hardware is not
-  automated or tested** (`hardware_tested: false`). Flashing bootloaders is
-  risky — proceed only with a recovery path.
-- Modem: Linux-side userspace + firmware/NV can be staged; factory Bionic
-  loader/diskserver + ModemManager plugin are still required for full cellular.
-- WiFi/GUI/camera are not complete.
+  automated or tested** (`hardware_tested: false`).
+- Wired into the rootfs by default: kernel modules + DTB, board daemons, SSH,
+  **audio** (firmware + userspace + service), **ModemManager + w202ds plugin**,
+  and **WiFi** (WCN firmware + driver bring-up + NetworkManager/wpa_supplicant;
+  per-device MAC is read from the device `prodnv` partition at boot).
+- Public by default / no secrets: WCN & modem *firmware* are fetched from
+  `w202ds-linux`; **private inputs are optional** and only used if you add them
+  (modem NV, audio ACF/XML + Android runtime). Steps skip gracefully when absent.
+- Still pending: `w202-modem` runtime service wiring and on-device modem/NV
+  validation; graphical desktop; a full flashable disk image + real-hardware
+  validation.
 
 ## License & attribution
 
