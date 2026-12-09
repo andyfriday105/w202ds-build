@@ -1,0 +1,22 @@
+# ---- Private inputs (bring your own) ----
+private_deps/**/*.img
+private_deps/**/SHA256SUMS.txt
+!private_deps/README.md
+!private_deps/.gitignore
+
+# ---- Provided bootloader blob (bring your own) ----
+assets/*.bin
+assets/*.img
+
+# ---- Build outputs ----
+*.tar.gz
+*.cpio.lz4
+*.fd
+*.efi
+*.o
+*.ko
+build/
+rootfs/
+ros/
+arts/
+*.log
