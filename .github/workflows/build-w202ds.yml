@@ -186,7 +186,7 @@ jobs:
         run: |
           git clone https://github.com/Yeamika/reimuks.git reimuks
           cd reimuks
-          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default"
+          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable"
           git submodule update --init --depth=1 devices/w202ds/kernel
           git -C devices/w202ds/kernel submodule update --init --depth=1 \
             kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
@@ -311,7 +311,7 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
             flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
             mmdebstrap debootstrap arch-test qemu-user-static binfmt-support debian-archive-keyring \
-            openssh-client fakeroot rsync cpio gzip xz-utils zstd \
+            openssh-client fakeroot rsync cpio gzip xz-utils zstd e2fsprogs \
             meson ninja-build pkg-config libglib2.0-dev libglib2.0-dev-bin gettext xsltproc
 
       - name: Enable qemu-aarch64 binfmt
@@ -324,7 +324,7 @@ jobs:
         run: |
           git clone https://github.com/Yeamika/reimuks.git reimuks
           cd reimuks
-          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default"
+          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable"
           git submodule update --init --depth=1 devices/w202ds/kernel
           git -C devices/w202ds/kernel submodule update --init --depth=1 \
             kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
@@ -567,7 +567,7 @@ jobs:
           [ -f "$AUDCP" ] || AUDCP=private_deps/audio/l_agdsp_a.img
           ACF="$IN_DIR/aw883xx_acf.bin"; XML="$IN_DIR/dsp_vbc.xml"
           test -f "$AUDCP" || { echo "::error::missing AUDCP l_agdsp_a.img"; exit 1; }
-          if [ ! -f "$ACF" ] || [ ! -f "$XML" ]; then echo "::warning::audio private inputs (aw883xx_acf.bin / dsp_vbc.xml) absent; skipping audio firmware"; exit 0; fi
+          if [ ! -f "$ACF" ] || [ ! -f "$XML" ]; then echo "::warning::audio private inputs absent; skipping audio firmware"; exit 0; fi
           test -f "$FW/prepare.py" || { echo "::error::prepare.py missing"; exit 1; }
           rm -rf audio_out && mkdir -p audio_out
           python3 "$FW/prepare.py" --audcp "$AUDCP" --acf "$ACF" --dsp-vbc-xml "$XML" --param-id 0x4b --out audio_out
@@ -669,7 +669,7 @@ jobs:
             sudo install -m0644 "$FW/$f" "rootfs/usr/lib/firmware/$f"
           done
           if [ -d "$AU/rootfs" ]; then sudo cp -a "$AU/rootfs/." rootfs/ ; fi
-          ( make -C "$AU" install DESTDIR="$PWD/rootfs" FIRMWARE="$FW" PYTHON=python3 CROSS_COMPILE=aarch64-linux-gnu- ) || echo "::warning::wcn userspace full install partial (Wi-Fi core still installed)"
+          ( make -C "$AU" install DESTDIR="$PWD/rootfs" FIRMWARE="$PWD/$FW" PYTHON=python3 CROSS_COMPILE=aarch64-linux-gnu- ) || echo "::warning::wcn userspace full install partial (Wi-Fi core still installed)"
           for svc in w202-wifi.service w202-wcn-reopen.service w202-bluetooth.service; do
             if [ -f "rootfs/usr/lib/systemd/system/$svc" ]; then
               sudo mkdir -p rootfs/etc/systemd/system/multi-user.target.wants
@@ -721,6 +721,18 @@ jobs:
           } > rootfs-manifest.txt
           cat rootfs-manifest.txt
 
+      - name: Build ext4 rootfs image
+        run: |
+          set -euxo pipefail
+          USED_MB=$(sudo du -sm rootfs | cut -f1)
+          SIZE_MB=$(( USED_MB + 1024 ))
+          echo "rootfs used ${USED_MB}MiB -> ext4 image ${SIZE_MB}MiB"
+          sudo rm -f w202ds-rootfs.ext4
+          sudo truncate -s ${SIZE_MB}M w202ds-rootfs.ext4
+          sudo mkfs.ext4 -F -L w202ds-rootfs -m 0 -d rootfs w202ds-rootfs.ext4
+          sudo tune2fs -l w202ds-rootfs.ext4 | grep -E 'Filesystem volume name|Block count|Block size' || true
+          ls -lh w202ds-rootfs.ext4
+
       - name: Upload rootfs artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -729,6 +741,7 @@ jobs:
             w202ds-rootfs-debian-trixie-arm64.tar.gz
             rootfs-manifest.txt
             versions.txt
+            w202ds-rootfs.ext4
             bringup_ed25519
             bringup_ed25519.pub
           if-no-files-found: error
@@ -825,3 +838,39 @@ jobs:
           else
             echo "::warning::Set repo secret BUILD_FAILURE_WEBHOOK to enable external failure notifications"
           fi
+
+  image:
+    if: ${{ always() && needs.boot.result == 'success' && needs.rootfs.result == 'success' }}
+    needs: [boot, rootfs]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (flash scripts)
+        uses: actions/checkout@v4
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: arts
+          merge-multiple: true
+      - name: Assemble fastboot flash bundle
+        run: |
+          set -euxo pipefail
+          mkdir -p bundle/images
+          if [ -f arts/w202ds-rootfs.ext4 ]; then
+            cp arts/w202ds-rootfs.ext4 bundle/images/rootfs.ext4
+          elif [ -f arts/w202ds-rootfs-debian-trixie-arm64.tar.gz ]; then
+            tar xzf arts/w202ds-rootfs-debian-trixie-arm64.tar.gz -C bundle/images/rootfs-mnt --one-top-level 2>/dev/null || { mkdir -p ros; tar xzf arts/*.tar.gz -C ros; USED_MB=$(du -sm ros|cut -f1); truncate -s $((USED_MB+1024))M bundle/images/rootfs.ext4; mkfs.ext4 -F -L w202ds-rootfs -m0 -d ros bundle/images/rootfs.ext4; }
+          else echo "::error::no rootfs artifact"; exit 1; fi
+          for pat in uboot-b-uefi.img w202ds.fd ramboot.img; do f=$(find arts -type f -name "$pat" | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true; done
+          f=$(find arts -type f -name '*.cpio.lz4' | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true
+          cp tools/flash_w202ds.sh bundle/ 2>/dev/null || true
+          cp tools/README_flash.md bundle/ 2>/dev/null || true
+          ( cd bundle && find . -type f ! -name SHA256SUMS.txt -print0 | xargs -0 sha256sum > SHA256SUMS.txt )
+          zip -r w202ds-flash-bundle.zip bundle
+          ls -lh w202ds-flash-bundle.zip
+      - name: Upload flash bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-flash-bundle
+          path: w202ds-flash-bundle.zip
+          if-no-files-found: error
+          retention-days: 14
