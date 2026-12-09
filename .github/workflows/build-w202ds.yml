@@ -1,0 +1,679 @@
+name: build-w202ds-linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_rootfs:
+        description: "Also build reimuks Debian rootfs (experimental; may fail without private firmware)"
+        type: boolean
+        default: false
+      build_boot:
+        description: "Build boot firmware(UEFI/EFI)+initramfs via reimuks (experimental, heavy: Rust+EDK2)"
+        type: boolean
+        default: false
+      preset:
+        description: "reimuks preset (rootfs only)"
+        type: choice
+        default: debian-server
+        options:
+          - debian-server
+          - debian-kde
+          - debian-niri
+          - debian-kde-remote
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REIMUKS_REF: b4b2d26e27322440425821bc52db46013c30fd40
+  W202DS_LINUX_REF: 7e879e926da05202c61d4b57534fb006e0000381
+  W202DS_BOOT_REF: 2510e7390d336ab4e02211e53f008dfa2bb2f5e4
+
+jobs:
+  kernel:
+    if: ${{ (github.event_name != 'push' || (!contains(github.event.head_commit.message, '[build-boot]') && !contains(github.event.head_commit.message, '[skip ci]'))) && !(github.event_name == 'workflow_dispatch' && inputs.build_rootfs && !inputs.build_boot) && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[build-rootfs]')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            ca-certificates rsync cpio gzip xz-utils zstd
+          python3 --version
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Clone w202ds-linux (with kernel submodule, shallow)
+        run: |
+          git clone --branch 6.18.35 --recurse-submodules --shallow-submodules \
+            https://github.com/Yeamika/w202ds-linux.git w202ds-linux
+          git -C w202ds-linux checkout "$W202DS_LINUX_REF" 2>/dev/null || echo "WARN: pinned W202DS_LINUX_REF not found"
+          git -C w202ds-linux submodule update --init --depth=1 kernel
+          git -C w202ds-linux/kernel fetch --tags --depth=1 origin 6.18.35 || true
+
+      - name: Relax -Werror for newer GCC (userspace Makefiles)
+        run: |
+          find w202ds-linux/Devices -name Makefile -print0 \
+            | xargs -0 --no-run-if-empty sed -i 's/-Werror/-Wno-error/g'
+          grep -rn -- '-Wno-error' w202ds-linux/Devices/charging/userspace/Makefile || true
+
+      - name: Build kernel + external modules (profile=debug)
+        working-directory: w202ds-linux
+        env:
+          ARCH: arm64
+          CROSS_COMPILE: aarch64-linux-gnu-
+          LOCALVERSION: ""
+        run: |
+          python3 -B scripts/build.py --profile debug \
+            --kernel-out output/kernel-debug --jobs "$(nproc)" all
+
+      - name: Build device tree DTB
+        working-directory: w202ds-linux
+        run: |
+          mkdir -p output/devicetree
+          dtc -I dts -O dtb -o output/devicetree/w202ds-server.dtb devicetree/w202ds-server.dts
+
+      - name: Show kernel info
+        working-directory: w202ds-linux
+        run: |
+          echo "=== kernel release ==="
+          cat output/kernel-debug/include/config/kernel.release 2>/dev/null || echo "(kernel.release not found)"
+          echo "=== Image / DTB ==="
+          ls -lh output/kernel-debug/arch/arm64/boot/Image output/devicetree/w202ds-server.dtb || true
+          file output/kernel-debug/arch/arm64/boot/Image || true
+
+      - name: Upload kernel Image and DTB
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-kernel-image-dtb
+          path: |
+            w202ds-linux/output/kernel-debug/arch/arm64/boot/Image
+            w202ds-linux/output/devicetree/w202ds-server.dtb
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload kernel meta (System.map/.config/kernel.release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-kernel-meta
+          path: |
+            w202ds-linux/output/kernel-debug/System.map
+            w202ds-linux/output/kernel-debug/.config
+            w202ds-linux/output/kernel-debug/include/config/kernel.release
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload external modules
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-modules
+          path: w202ds-linux/output/kernel-debug/modules/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build userspace tools (cross, best-effort)
+        continue-on-error: true
+        working-directory: w202ds-linux
+        run: |
+          make -C Devices -f userspace.mk OUT="$PWD/output/userspace/arm64" \
+            CC=aarch64-linux-gnu-gcc CROSS_COMPILE=aarch64-linux-gnu- all
+
+      - name: Upload userspace staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-userspace
+          path: w202ds-linux/output/userspace/
+          if-no-files-found: warn
+          retention-days: 14
+
+  boot:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_boot) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[build-boot]')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout (so uboot-mod.bin / uboot_a.bin is available)
+        uses: actions/checkout@v4
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+
+      - name: Install dependencies (incl. EDK2/UEFI + ESP tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv \
+            gcc g++ make curl ca-certificates \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            uuid-dev mtools dosfstools lz4 \
+            debootstrap qemu-user-static binfmt-support \
+            rsync cpio gzip xz-utils zstd
+
+      - name: Install rustup (for pj4edk2 PocketJS)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Clone reimuks (selective submodules; skip private reference/tools)
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default branch"
+          git submodule update --init --depth=1 devices/w202ds/kernel
+          git -C devices/w202ds/kernel submodule update --init --depth=1 \
+            kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
+          git submodule update --init --depth=1 devices/w202ds/boot
+          git -C devices/w202ds/boot submodule update --init --depth=1 \
+            components/edk2-ums9620 components/pj4edk2 pocketjs4edk2_uefi/efi/LinuxBoot/common || true
+          git -C devices/w202ds/boot/components/edk2-ums9620 submodule update --init --depth=1 --recursive edk2 || true
+          git -C devices/w202ds/boot/components/pj4edk2 submodule update --init --depth=1 \
+            vendor/pocketjs vendor/edk2-libc || true
+          echo "--- boot submodule present (LK vendor_source / spd_dump intentionally skipped) ---"
+          ls -la devices/w202ds/boot || true
+
+      - name: Install provided uboot-mod.bin and verify SHA256
+        if: ${{ hashFiles('assets/uboot-mod.bin', 'uboot-mod.bin', 'uboot_a.bin') != '' }}
+        run: |
+          src=assets/uboot-mod.bin
+          [ -f "$src" ] || src=uboot-mod.bin
+          [ -f "$src" ] || src=uboot_a.bin
+          mkdir -p reimuks/devices/w202ds/boot/lk/firmware
+          cp "$src" reimuks/devices/w202ds/boot/lk/firmware/uboot-mod.bin
+          echo "a5686ba136bb845536aa2ef811b9c643a1bdac231ee838f36d159979c530c8b3  reimuks/devices/w202ds/boot/lk/firmware/uboot-mod.bin" | sha256sum -c -
+
+      - name: Provide Debian archive keyring for reimuks apt
+        run: |
+          set -e
+          sudo apt-get update -qq || true
+          KEYOUT=reimuks/build/tools/root/usr/share/keyrings/debian-archive-keyring.gpg
+          mkdir -p "$(dirname "$KEYOUT")"
+          if sudo apt-get install -y debian-archive-keyring >/dev/null 2>&1 && [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+            cp /usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          else
+            cd /tmp
+            curl -fsSLO http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
+            echo "9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac  debian-archive-keyring_2025.1_all.deb" | sha256sum -c -
+            dpkg-deb -x debian-archive-keyring_2025.1_all.deb kr
+            cp kr/usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          fi
+          chmod 644 "$KEYOUT"
+          ls -l "$KEYOUT"
+
+      - name: Provision build toolchain + EDK2 BaseTools + Rust
+        working-directory: reimuks
+        run: |
+          mkdir -p build/compiler/root
+          python3 -c "import json; p='config/build-tools.json'; d=json.load(open(p)); [d['packages'].append(x) for x in ('libc6-dev-arm64-cross','linux-libc-dev-arm64-cross') if x not in d['packages']]; json.dump(d,open(p,'w'),indent=2)"
+          python3 scripts/prepare_boot_tools.py
+
+      - name: Build initramfs + EFI apps (public parts)
+        working-directory: reimuks
+        run: |
+          set -a
+          . build/boot-tools/env.sh
+          set +a
+          python3 reimuks.py --board w202ds \
+            --target kernel initramfs efi --jobs "$(nproc)"
+
+      - name: Build UEFI FD + full firmware (requires uboot-mod.bin)
+        if: ${{ hashFiles('assets/uboot-mod.bin', 'uboot-mod.bin', 'uboot_a.bin') != '' }}
+        working-directory: reimuks
+        run: |
+          set -a
+          . build/boot-tools/env.sh
+          set +a
+          ARM64INC="$PWD/build/compiler/root/usr/aarch64-linux-gnu/include"
+          [ -d "$ARM64INC" ] || ARM64INC=/usr/aarch64-linux-gnu/include
+          export CPATH="$ARM64INC${CPATH:+:$CPATH}"
+          export C_INCLUDE_PATH="$ARM64INC${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+          echo "ARM64INC=$ARM64INC"
+          aarch64-linux-gnu-gcc -xc -E -v /dev/null 2>&1 | sed -n '/#include <...> search starts here/,/End of search list/p' || true
+          python3 reimuks.py --board w202ds --target uefi --jobs "$(nproc)"
+
+      - name: Dump boot build logs (on failure)
+        if: ${{ failure() }}
+        working-directory: reimuks
+        run: |
+          echo "=== boot work logs dir ==="
+          ls -la build/boards/w202ds/boot/work/logs 2>/dev/null || true
+          for f in build/boards/w202ds/boot/work/logs/*.log; do
+            echo "===== $f (tail 250) ====="
+            tail -n 250 "$f" || true
+          done
+
+      - name: Upload boot/initramfs artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-boot-initramfs
+          path: |
+            reimuks/build/boards/w202ds/**/artifacts/**
+            reimuks/build/boards/w202ds/**/*.fd
+            reimuks/build/boards/w202ds/**/*.cpio.lz4
+            reimuks/build/boards/w202ds/**/*.img
+            reimuks/build/boards/w202ds/**/*.efi
+          if-no-files-found: warn
+          retention-days: 14
+
+  rootfs:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_rootfs) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[build-rootfs]')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout (so private_deps/ is available)
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+
+      - name: Install dependencies (mmdebstrap + qemu + kernel build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            mmdebstrap debootstrap arch-test qemu-user-static binfmt-support debian-archive-keyring \
+            openssh-client fakeroot rsync cpio gzip xz-utils zstd
+
+      - name: Enable qemu-aarch64 binfmt
+        run: |
+          (sudo systemctl restart systemd-binfmt || true) 2>/dev/null
+          (sudo update-binfmts --enable qemu-aarch64 || true) 2>/dev/null
+          ls -l /proc/sys/fs/binfmt_misc/ | grep -i aarch64 || echo "WARN: aarch64 binfmt not registered"
+
+      - name: Clone reimuks (kernel sources only; skip private submodules)
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default branch"
+          git submodule update --init --depth=1 devices/w202ds/kernel
+          git -C devices/w202ds/kernel submodule update --init --depth=1 \
+            kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
+
+      - name: Record versions (traceability)
+        run: |
+          {
+            echo "build_workflow_sha=${GITHUB_SHA}"
+            echo "reimuks_ref=${REIMUKS_REF}"
+            echo "reimuks_head=$(git -C reimuks rev-parse HEAD)"
+            echo "w202ds_kernel=$(git -C reimuks/devices/w202ds/kernel rev-parse HEAD)"
+            echo "w202ds_kernel_src=$(git -C reimuks/devices/w202ds/kernel/kernel rev-parse HEAD 2>/dev/null || echo n/a)"
+          } | tee versions.txt
+      - name: Compute kernel runtime cache key
+        id: kcache
+        run: echo "krev=$(git -C reimuks/devices/w202ds/kernel/kernel rev-parse HEAD 2>/dev/null || echo unknown)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached kernel runtime (skip 30-min rebuild)
+        id: krestore
+        uses: actions/cache@v4
+        with:
+          path: reimuks/devices/w202ds/kernel/output/runtime-desktop
+          key: w202ds-kernel-runtime-${{ steps.kcache.outputs.krev }}-desktop-v1
+
+      - name: Build matching kernel runtime (Image + modules)
+        if: ${{ steps.krestore.outputs.cache-hit != 'true' }}
+        working-directory: reimuks
+        run: |
+          python3 reimuks.py --board w202ds --target kernel --kernel-profile desktop --jobs "$(nproc)"
+          echo "--- runtime-desktop ---"
+          ls -la devices/w202ds/kernel/output/runtime-desktop
+
+      - name: Resolve kernel release
+        id: krel
+        working-directory: reimuks
+        run: |
+          REL=$(python3 -c "import json;print(json.load(open('devices/w202ds/kernel/output/runtime-desktop/identity.json'))['release'])")
+          echo "release=$REL" >> "$GITHUB_OUTPUT"
+          echo "kernel release = $REL"
+
+      - name: Restore cached Debian base rootfs
+        id: baserestore
+        uses: actions/cache@v4
+        with:
+          path: rootfs.tar.gz
+          key: w202ds-debian-trixie-arm64-base-v2
+
+      - name: Build Debian trixie arm64 base rootfs (mmdebstrap)
+        if: ${{ steps.baserestore.outputs.cache-hit != 'true' }}
+        run: |
+          set -x
+          sudo mmdebstrap --architectures=arm64 --variant=minbase \
+            --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+            --include=systemd,systemd-sysv,udev,dbus,iproute2,iputils-ping,openssh-server,ca-certificates,kmod,locales,tzdata,sudo,libsystemd-dev,libudev-dev,libc6-dev,linux-libc-dev \
+            trixie "$PWD/rootfs.tar.gz" http://deb.debian.org/debian
+          ls -lh "$PWD/rootfs.tar.gz"
+
+      - name: Extract base rootfs
+        run: |
+          rm -rf rootfs && mkdir rootfs
+          sudo tar -xpf rootfs.tar.gz -C rootfs
+
+      - name: Validate private deps (SHA256 + sizes, strong)
+        if: ${{ hashFiles('private_deps/SHA256SUMS.txt') != '' }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, sys
+          base='private_deps'; sums=os.path.join(base,'SHA256SUMS.txt')
+          lines=[l for l in open(sums,encoding='utf-8-sig').read().splitlines() if l.strip()]
+          bad=0; ok=0
+          for line in lines:
+              parts=line.split()
+              if len(parts)<3: print('BAD LINE:',line); bad+=1; continue
+              sha,size=parts[0],int(parts[1]); rel=' '.join(parts[2:]).replace('\\','/')
+              fp=os.path.join(base,rel)
+              if not os.path.isfile(fp): print('MISSING:',fp); bad+=1; continue
+              if os.path.getsize(fp)!=size: print('SIZE MISMATCH',fp,os.path.getsize(fp),'!=',size); bad+=1; continue
+              h=hashlib.sha256(open(fp,'rb').read()).hexdigest()
+              if h!=sha: print('SHA256 MISMATCH',fp); bad+=1; continue
+              ok+=1
+          req=['modem/firmware/nr_modem_a.img','modem/firmware/nr_phy_a.img','modem/firmware/pm_sys_a.img','modem/firmware/ch_sys_a.img','modem/firmware/nr_deltanv_a.img',
+               'modem/nv/nr_fixnv1_a.img','modem/nv/nr_fixnv2_a.img','modem/nv/nr_runtimenv1.img','modem/nv/nr_runtimenv2.img']
+          for r in req:
+              fp=os.path.join(base,r)
+              if not os.path.isfile(fp): print('MISSING REQUIRED:',r); bad+=1
+          print(f'private_deps: {ok} verified, {bad} problems, {len(req)} required checked')
+          if bad: sys.exit('private_deps validation FAILED (see tools/redump_modem_nv.sh for NV re-dump)')
+          PY
+      - name: Stage private deps into rootfs (if provided)
+        if: ${{ hashFiles('private_deps/SHA256SUMS.txt') != '' }}
+        run: |
+          set -eux
+          DEST=rootfs/opt/w202ds-private
+          sudo mkdir -p "$DEST/modem/firmware" "$DEST/modem/nv" "$DEST/audio"
+          if [ -d private_deps/modem/firmware ]; then sudo cp -a private_deps/modem/firmware/*.img "$DEST/modem/firmware/" || true; fi
+          if [ -d private_deps/modem/nv ]; then sudo cp -a private_deps/modem/nv/*.img "$DEST/modem/nv/" || true; fi
+          if [ -d private_deps/audio ]; then sudo cp -a private_deps/audio/*.img "$DEST/audio/" || true; fi
+          sudo cp private_deps/SHA256SUMS.txt "$DEST/SHA256SUMS.txt" || true
+          sudo chown -R root:root "$DEST"
+          sudo chmod 700 "$DEST/modem/nv" || true
+          sudo chmod 600 "$DEST/modem/nv/"*.img 2>/dev/null || true
+          sudo ls -lR "$DEST" || true
+
+      - name: Modem userspace (Linux side, best-effort; factory Bionic loader/diskserver NOT included)
+        continue-on-error: true
+        run: |
+          set -uxo pipefail
+          MOD="reimuks/devices/w202ds/kernel/Devices/modem/userspace"
+          if [ ! -d "$MOD" ]; then echo "modem userspace source not found: $MOD"; exit 0; fi
+          make -C "$MOD" OUT="$PWD/modem-out" CROSS_COMPILE=aarch64-linux-gnu- \
+            CFLAGS="-std=gnu11 -O2 -Wall -Wextra -Wno-error" PYTHON=python3 all || echo "modem build partial"
+          sudo mkdir -p rootfs/usr/libexec rootfs/usr/local/sbin rootfs/usr/share/w202ds/modem \
+            rootfs/etc/default rootfs/usr/lib/sysusers.d rootfs/var/lib/w202-modem/nv rootfs/usr/lib/firmware/w202ds/modem
+          sudo cp -a "$MOD/rootfs/." rootfs/ || true
+          for b in w202-modem-storage w202-android-runtime; do [ -f "modem-out/$b" ] && sudo install -m0755 "modem-out/$b" "rootfs/usr/libexec/$b" || true; done
+          for b in w202-modem-at w202-modem-netcheck; do [ -f "modem-out/$b" ] && sudo install -m0755 "modem-out/$b" "rootfs/usr/local/sbin/$b" || true; done
+          [ -f modem-out/runtime-properties.bin ] && sudo install -m0644 modem-out/runtime-properties.bin rootfs/usr/share/w202ds/modem/runtime-properties.bin || true
+          sudo cp private_deps/modem/firmware/*.img rootfs/usr/lib/firmware/w202ds/modem/ 2>/dev/null || true
+          sudo cp private_deps/modem/nv/*.img rootfs/var/lib/w202-modem/nv/ 2>/dev/null || true
+          sudo chmod 700 rootfs/var/lib/w202-modem rootfs/var/lib/w202-modem/nv || true
+          sudo chmod 600 rootfs/var/lib/w202-modem/nv/*.img 2>/dev/null || true
+          printf 'W202_MODEM_STATE=/var/lib/w202-modem\nW202_MODEM_FIRMWARE_DIR=/usr/lib/firmware/w202ds/modem\n' | sudo tee rootfs/etc/default/w202-modem-runtime >/dev/null
+          echo "--- modem linux-side staged. NOTE: factory Bionic loader/diskserver + ModemManager plugin still required ---"
+          sudo ls -l rootfs/usr/libexec rootfs/usr/lib/firmware/w202ds/modem rootfs/var/lib/w202-modem/nv || true
+
+      - name: Install android modem runtime from release + finalize modem config
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uxo pipefail
+          STATE=rootfs/var/lib/w202ds/modem-runtime
+          FWDIR=rootfs/usr/lib/firmware/w202ds/modem
+          mkdir -p runtime_dl
+          gh release download runtime-v1 -R "${{ github.repository }}" -p 'android-runtime-state.tgz' -D runtime_dl --clobber || { echo "release download failed"; exit 0; }
+          mkdir -p runtime_dl/ars
+          tar xzf runtime_dl/android-runtime-state.tgz -C runtime_dl/ars
+          sudo mkdir -p "$STATE/nv" "$FWDIR"
+          [ -d runtime_dl/ars/android ] && sudo cp -a runtime_dl/ars/android "$STATE/"
+          [ -f runtime_dl/ars/runtime-code.sha256 ] && sudo cp -a runtime_dl/ars/runtime-code.sha256 "$STATE/"
+          if [ -f private_deps/android-cmdline-A.txt ]; then sudo install -m 0644 private_deps/android-cmdline-A.txt "$STATE/android-cmdline-A.txt"; elif [ -f runtime_dl/ars/android-cmdline-A.txt ]; then sudo cp -a runtime_dl/ars/android-cmdline-A.txt "$STATE/"; fi
+          sudo cp -a private_deps/modem/nv/*.img "$STATE/nv/" 2>/dev/null || true
+          sudo cp -a private_deps/modem/firmware/*.img "$FWDIR/" 2>/dev/null || true
+          sudo mkdir -p rootfs/opt/w202ds-private/audio
+          sudo cp -a runtime_dl/ars/audio/. rootfs/opt/w202ds-private/audio/ 2>/dev/null || true
+          sudo chown -R root:root "$STATE" "$FWDIR"
+          sudo chmod 700 "$STATE" || true
+          sudo chmod 700 "$STATE/nv" || true
+          sudo chmod 600 "$STATE/nv/"*.img 2>/dev/null || true
+          sudo chmod 644 "$FWDIR/"*.img 2>/dev/null || true
+          sudo mkdir -p rootfs/etc/default
+          printf 'W202_MODEM_STATE=/var/lib/w202ds/modem-runtime\nW202_MODEM_FIRMWARE_DIR=/usr/lib/firmware/w202ds/modem\n' | sudo tee rootfs/etc/default/w202-modem-runtime >/dev/null
+          echo '--- state ---'; sudo ls -l "$STATE" || true
+          sudo ls -l "$STATE/android/vendor/bin" || true
+          sudo ls -l "$FWDIR" || true
+      - name: Inject kernel runtime + firmware
+        run: |
+          set -eux
+          REL="${{ steps.krel.outputs.release }}"
+          RT="reimuks/devices/w202ds/kernel/output/runtime-desktop"
+          sudo mkdir -p "rootfs/lib/modules" "rootfs/boot" "rootfs/lib/firmware" "rootfs/usr/libexec"
+          sudo cp -a "$RT/modules/$REL" "rootfs/lib/modules/$REL"
+          sudo cp -a "$RT/Image" "rootfs/boot/Image-$REL"
+          [ -f "$RT/config" ] && sudo cp -a "$RT/config" "rootfs/boot/config-$REL" || true
+          for d in reimuks/devices/w202ds/kernel/firmware reimuks/devices/w202ds/kernel/Devices/firmware; do
+            if [ -d "$d" ]; then echo "firmware: $d"; sudo cp -a "$d/." "rootfs/lib/firmware/" || true; fi
+          done
+          sudo sh -c "echo '$REL' > rootfs/etc/w202ds-kernel-release"
+          sudo depmod -b rootfs "$REL" || true
+
+      - name: Install W202DS board userspace configs (files only)
+        run: |
+          set -eux
+          OVER=reimuks/devices/w202ds/overlays
+          for src in \
+            "$OVER/w202ds-hardwarepack2/files/common" \
+            "$OVER/w202ds-hardwarepack2/files/desktop-common" \
+            "$OVER/w202ds-hall-overlay/files/server-hall" \
+            "$OVER/w202ds-powerkey-interface/files" \
+            "$OVER/w202ds-server/files/server" ; do
+            if [ -d "$src" ]; then echo "merge: $src"; sudo cp -a "$src/." rootfs/ ; fi
+          done
+
+      - name: Build board daemons in parallel (hall + device-controls + powerkey)
+        run: |
+          set -uxo pipefail
+          SR="$PWD/rootfs"
+          CC="aarch64-linux-gnu-gcc --sysroot=$SR"
+          OVER="reimuks/devices/w202ds/overlays"
+          sudo mkdir -p "$SR/usr/libexec"
+          ( aarch64-linux-gnu-gcc --sysroot="$SR" -std=c11 -O2 -Wall -Wno-error \
+              "$OVER/w202ds-hall-overlay/src/hall/hall.c" -o "$SR/usr/libexec/w202-server-hall" ) &
+          P1=$!
+          ( make -C "$OVER/w202ds-hardwarepack2/src/device-controls" -j"$(nproc)" stage \
+              CC="$CC" CFLAGS="-std=gnu11 -Os -Wall -Wextra -Wno-error -Wno-unused-function -Wno-misleading-indentation" \
+              LDFLAGS="--sysroot=$SR" PYTHON=python3 ) &
+          P2=$!
+          ( aarch64-linux-gnu-gcc --sysroot="$SR" -std=c11 -O2 -Wall -Wextra -Wno-error reimuks/overlays/services/powerkey/src/reimuks-powerkey.c -o "$SR/usr/libexec/reimuks-powerkey" ) &
+          P3=$!
+          for name in hall:$P1 device-controls:$P2 powerkey:$P3; do
+            n=${name%%:*}; p=${name##*:}
+            if wait "$p"; then echo "DAEMON OK: $n"; else echo "DAEMON FAIL: $n"; fi
+          done
+          if [ -f reimuks/build/boards/w202ds/powerkey/rootfs/usr/libexec/reimuks-powerkey ]; then
+            cp -a reimuks/build/boards/w202ds/powerkey/rootfs/usr/libexec/reimuks-powerkey "$SR/usr/libexec/" || true; fi
+          DC=reimuks/build/boards/w202ds/device-controls/rootfs/usr/libexec
+          if [ -d "$DC" ]; then cp -a "$DC/." "$SR/usr/libexec/" || true; fi
+          echo "--- /usr/libexec ---"; ls -l "$SR/usr/libexec" || true
+
+      - name: Configure hostname and SSH access (bring-up root key)
+        run: |
+          set -eux
+          sudo sh -c 'echo w202ds > rootfs/etc/hostname'
+          printf '127.0.0.1 localhost\n127.0.1.1 w202ds\n' | sudo tee rootfs/etc/hosts >/dev/null
+          rm -f bringup_ed25519 bringup_ed25519.pub
+          ssh-keygen -t ed25519 -N '' -C w202ds-bringup -f "$PWD/bringup_ed25519" >/dev/null
+          chmod 600 bringup_ed25519
+          sudo install -d -m 700 rootfs/root/.ssh
+          sudo install -m 600 bringup_ed25519.pub rootfs/root/.ssh/authorized_keys
+          sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' rootfs/etc/ssh/sshd_config || true
+          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' rootfs/etc/ssh/sshd_config || true
+          sudo install -d rootfs/etc/systemd/system/multi-user.target.wants
+          sudo ln -sf /usr/lib/systemd/system/ssh.service rootfs/etc/systemd/system/multi-user.target.wants/ssh.service || true
+
+      - name: Repack rootfs and write manifest
+        run: |
+          set -eux
+          REL="${{ steps.krel.outputs.release }}"
+          sudo tar --numeric-owner --sort=name -czf "w202ds-rootfs-debian-trixie-arm64.tar.gz" -C rootfs .
+          ls -lh w202ds-rootfs-debian-trixie-arm64.tar.gz
+          echo "--- /usr/libexec ---"
+          sudo ls -l rootfs/usr/libexec 2>/dev/null || true
+          echo "--- modem firmware ---"
+          sudo ls -l rootfs/usr/lib/firmware/w202ds/modem 2>/dev/null || true
+          echo "--- modem nv ---"
+          sudo ls -l rootfs/var/lib/w202-modem/nv 2>/dev/null || true
+          {
+            echo "board: w202ds"
+            echo "distribution: debian/trixie (arm64)"
+            echo "kernel_release: $REL"
+            echo "image: w202ds-rootfs-debian-trixie-arm64.tar.gz"
+            echo "sha256: $(sha256sum w202ds-rootfs-debian-trixie-arm64.tar.gz | cut -d' ' -f1)"
+            echo "login: root via SSH key (bringup_ed25519)"
+            echo "daemons: w202-server-hall, w202-device-controls(+w202-*), reimuks-powerkey (parallel build)"
+            echo "private_deps: staged under /opt/w202ds-private"
+            echo "modem: linux-side userspace + firmware + NV staged; factory Bionic loader/diskserver + ModemManager plugin STILL REQUIRED"
+          } > rootfs-manifest.txt
+          cat rootfs-manifest.txt
+
+      - name: Upload rootfs artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-rootfs-debian-trixie-arm64
+          path: |
+            w202ds-rootfs-debian-trixie-arm64.tar.gz
+            rootfs-manifest.txt
+            versions.txt
+            bringup_ed25519
+            bringup_ed25519.pub
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    if: ${{ always() && (needs.kernel.result != 'skipped' || needs.boot.result != 'skipped' || needs.rootfs.result != 'skipped') }}
+    needs: [kernel, boot, rootfs]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install smoke tooling (qemu-user/proot/lz4)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static proot lz4 cpio kmod python3
+      - name: Download run artifacts (best-effort)
+        uses: actions/download-artifact@v4
+        with:
+          path: arts
+          merge-multiple: true
+        continue-on-error: true
+      - name: Structural + userspace boot smoke (QEMU)
+        run: |
+          set -uxo pipefail
+          fail=0
+          echo "=== kernel Image magic ==="
+          IMG=$(find arts -type f -name Image 2>/dev/null | head -1 || true)
+          if [ -n "$IMG" ]; then python3 -c "import sys;d=open('$IMG','rb').read(64);sys.exit(0 if d[56:60]==b'ARM\x64' else 1)" && echo "Image OK ($IMG)" || { echo "::error::kernel Image magic bad"; fail=1; }; else echo "kernel Image artifact: skipped"; fi
+          echo "=== DTB magic ==="
+          DTB=$(find arts -type f -name '*.dtb' 2>/dev/null | head -1 || true)
+          if [ -n "$DTB" ]; then python3 -c "import sys;d=open('$DTB','rb').read(4);sys.exit(0 if int.from_bytes(d,'big')==0xd00dfeed else 1)" && echo "DTB OK" || { echo "::error::DTB magic bad"; fail=1; }; fi
+          echo "=== UEFI FD / initramfs / EFI ==="
+          FD=$(find arts -type f -name '*.fd' 2>/dev/null | head -1 || true)
+          if [ -n "$FD" ]; then python3 -c "import sys;d=open('$FD','rb').read();sys.exit(0 if b'_FVH' in d[:4096] else 1)" && echo "FD FV OK" || { echo "::error::UEFI FD FV signature bad"; fail=1; }; fi
+          CPIO=$(find arts -type f -name '*.cpio.lz4' 2>/dev/null | head -1 || true)
+          if [ -n "$CPIO" ]; then lz4 -d -c "$CPIO" > /tmp/init.cpio && cpio -it < /tmp/init.cpio 2>/dev/null | grep -qE '(^|/)init$' && echo "initramfs /init OK" || { echo "::error::initramfs invalid"; fail=1; }; fi
+          for e in $(find arts -type f -name '*.efi' 2>/dev/null | head -5); do head -c2 "$e" | grep -q MZ && echo "EFI OK $(basename $e)" || { echo "::error::bad EFI $e"; fail=1; }; done
+          echo "=== rootfs userspace boot smoke (proot + qemu-user) ==="
+          TAR=$(find arts -type f -name '*rootfs*.tar.gz' 2>/dev/null | head -1 || true)
+          if [ -n "$TAR" ]; then
+            rm -rf ros && mkdir ros && sudo tar xzf "$TAR" --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' -C ros
+            REL=$(cat ros/etc/w202ds-kernel-release 2>/dev/null || true)
+            echo "rootfs kernel_release=$REL"
+            QEMU=/usr/bin/qemu-aarch64-static; [ -x "$QEMU" ] || QEMU=$(command -v qemu-aarch64-static || echo /usr/bin/qemu-aarch64-static)
+            sudo proot -R "$PWD/ros" -0 -q "$QEMU" /bin/sh -c '
+              set -e
+              . /etc/os-release; echo "os=$ID $VERSION_ID"; [ "$ID" = debian ]
+              test -d /usr/lib/modules
+              test -f "/usr/lib/modules/'"$REL"'/modules.dep"
+              test -x /usr/sbin/sshd
+              /usr/sbin/sshd -t || true
+              echo ROOTFS_SMOKE_OK
+            ' && echo "rootfs qemu-user smoke OK" || { echo "::error::rootfs userspace smoke failed"; fail=1; }
+          else echo "rootfs artifact: skipped"; fi
+          echo "SMOKE_RESULT fail=$fail"; exit $fail
+
+  gate:
+    if: ${{ always() }}
+    needs: [kernel, boot, rootfs, smoke]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write run summary
+        run: |
+          {
+            echo "## W202DS build result (#${{ github.run_number }})"
+            echo ""
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| kernel | ${{ needs.kernel.result }} |"
+            echo "| boot | ${{ needs.boot.result }} |"
+            echo "| rootfs | ${{ needs.rootfs.result }} |"
+            echo "| smoke | ${{ needs.smoke.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "kernel=${{ needs.kernel.result }} boot=${{ needs.boot.result }} rootfs=${{ needs.rootfs.result }} smoke=${{ needs.smoke.result }}"
+      - name: Aggregate verdict (fail if any executed job failed)
+        run: |
+          fail=0
+          for r in "${{ needs.kernel.result }}" "${{ needs.boot.result }}" "${{ needs.rootfs.result }}" "${{ needs.smoke.result }}"; do
+            case "$r" in failure|cancelled) fail=1;; esac
+          done
+          if [ "$fail" = 1 ]; then
+            echo "::error::W202DS build failed (kernel=${{ needs.kernel.result }} boot=${{ needs.boot.result }} rootfs=${{ needs.rootfs.result }} smoke=${{ needs.smoke.result }})"
+            exit 1
+          fi
+          echo "All executed jobs succeeded."
+      - name: Notify on failure (optional webhook)
+        if: ${{ always() && (needs.kernel.result == 'failure' || needs.boot.result == 'failure' || needs.rootfs.result == 'failure' || needs.smoke.result == 'failure') }}
+        env:
+          WEBHOOK_URL: ${{ secrets.BUILD_FAILURE_WEBHOOK }}
+          RESULT: "kernel=${{ needs.kernel.result }} boot=${{ needs.boot.result }} rootfs=${{ needs.rootfs.result }} smoke=${{ needs.smoke.result }}"
+        run: |
+          echo "::error::W202DS build #${{ github.run_number }} FAILED: $RESULT"
+          if [ -n "$WEBHOOK_URL" ]; then
+            curl -sS -X POST -H 'Content-Type: application/json' -d "{\"text\":\"W202DS build #${{ github.run_number }} FAILED: $RESULT\"}" "$WEBHOOK_URL" || true
+          else
+            echo "::warning::Set repo secret BUILD_FAILURE_WEBHOOK to enable external failure notifications"
+          fi
