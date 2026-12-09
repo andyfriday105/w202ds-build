@@ -13,6 +13,8 @@ from **your own device**. The CI strong-validates `private_deps/` when present.
 | CH fw A | `Devices/sensorhub/firmware/stock-partitions/ch_sys_a.img` | 16,777,216 |
 | AUDCP audio | `Devices/audio/firmware/stock-partitions/l_agdsp_a.img` | 6,291,456 |
 
+**Convenience:** `python3 tools/fetch_public_firmware.py --write-sums` downloads and verifies these 5 public files into the layout automatically (needs python3 + network).
+
 Verify each file's SHA-256/bytes against the sibling `manifest.json`. These are
 **stock partition containers**; per upstream, use the project's prepare/loader
 (`Devices/audio/firmware/prepare.py`, modem runtime) rather than assuming they are
