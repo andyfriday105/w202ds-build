@@ -1,13 +1,13 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 REM ============================================================
-REM  W202DS fastboot flash helper (Windows 10)  — SAFE version
-REM  用法(在本 bundle 目录内运行):
-REM    flash_w202ds.bat --dry-run        只预览映射+校验，不刷
-REM    flash_w202ds.bat                  交互输入 YES 后刷写
-REM    flash_w202ds.bat -y               免交互(脚本/批量)
-REM  可设环境变量覆盖: IMAGES / BOOT_LABEL / ROOTFS_LABEL / EXTRA
-REM    EXTRA="label:file label:file"  额外镜像映射(如 rootfs_a:rootfs.ext4)
+REM  W202DS fastboot flash helper (Windows 10) - SAFE version
+REM  Run inside the extracted bundle folder.
+REM    flash_w202ds.bat --dry-run   preview mapping + checks only
+REM    flash_w202ds.bat             interactive, type YES to flash
+REM    flash_w202ds.bat -y          no prompt (batch/CI)
+REM  Env overrides: IMAGES / BOOT_LABEL / ROOTFS_LABEL / EXTRA
+REM    EXTRA="label:file label:file"   extra image mappings
 REM ============================================================
 if "%IMAGES%"=="" set "IMAGES=images"
 if "%BOOT_LABEL%"=="" set "BOOT_LABEL=boot_b"
@@ -37,7 +37,7 @@ echo -- required image check
 if not exist "%IMAGES%\uboot-b-uefi.img" ( echo ERROR: missing %IMAGES%\uboot-b-uefi.img & goto fail_exit )
 if not exist "%IMAGES%\rootfs.ext4"      ( echo ERROR: missing %IMAGES%\rootfs.ext4 & goto fail_exit )
 
-echo -- integrity (SHA256SUMS.txt)
+echo -- integrity check (SHA256SUMS.txt)
 if exist SHA256SUMS.txt (
   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ok=$true; Get-Content -LiteralPath 'SHA256SUMS.txt' | ForEach-Object { $l=$_.Trim(); if($l -eq ''){ return }; $i=$l.IndexOf('  '); if($i -lt 1){ return }; $h=$l.Substring(0,$i).Trim().ToLower(); $f=$l.Substring($i).Trim(); if($f.StartsWith('*')){ $f=$f.Substring(1) }; if(-not (Test-Path -LiteralPath $f)){ Write-Host ('MISSING '+$f); $ok=$false } else { $a=(Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLower(); if($a -ne $h){ Write-Host ('BAD '+$f); $ok=$false } } }; if(-not $ok){ exit 1 }"
   if errorlevel 1 ( echo ERROR: checksum failed & goto fail_exit )
@@ -84,18 +84,18 @@ exit /b 0
 
 :done_ok
 echo.
-echo -- ALL FLASHES OK.  重启: fastboot reboot
-echo    A/B: 请勿刷 boot_a(保留 A 槽兜底); 首次建议先只刷 boot_b + rootfs 验证能否启动。
+echo -- ALL FLASHES OK.  Reboot: fastboot reboot
+echo    A/B device: do NOT flash boot_a (keep slot A as fallback). First test flash boot_b + rootfs only.
 if not "%ASSUME%"=="1" pause
 exit /b 0
 
 :rollback
 echo.
-echo !! FLASH FAILED -- 回滚建议:
-echo    1) 不要反复重启进入可能损坏的目标槽;
-echo    2) A/B 设备从 A 槽启动兜底(勿刷 boot_a);
-echo    3) 回刷原厂 boot/rootfs(官方固件); 或
-echo    4) 进 EDL(Unisoc BootROM) 用 spd_dump/ResearchDownload 恢复。
+echo !! FLASH FAILED -- rollback guidance:
+echo    1) Do not reboot repeatedly into the possibly-bad target slot.
+echo    2) A/B device: boot from slot A as fallback (do NOT flash boot_a).
+echo    3) Re-flash stock boot/rootfs from official firmware, OR
+echo    4) Recover via EDL (Unisoc BootROM) using spd_dump/ResearchDownload.
 if not "%ASSUME%"=="1" pause
 exit /b 1
 
