@@ -1,28 +1,39 @@
 # W202DS — fastboot flash bundle
 
-`images/`：
-- `uboot-b-uefi.img` — B 槽引导镜像(LK+UEFI)。刷到你的 boot B 分区。
+`images/`:
+- `uboot-b-uefi.img` — B 槽引导镜像(LK+UEFI)。刷到 boot B 分区。
 - `rootfs.ext4`      — ext4 根文件系统镜像。刷到 rootfs/userdata 分区。
-- `w202ds.fd` / `ramboot.img` / `*.cpio.lz4`（若在包内）— 按你设备布局映射到相应 by-name。
-- `flash_w202ds.sh` — 安全刷写脚本；`SHA256SUMS.txt` — 完整性。
+- (`w202ds.fd` / `ramboot.img` / `*.cpio.lz4` 若在包内) — 按设备布局映射。
+- `flash_w202ds.sh`(Linux/macOS) · `flash_w202ds.bat`(Windows) · `SHA256SUMS.txt`.
 
-## 无 GPT
-本包是**分区内容镜像**，不内置整盘分区表；按你设备的 **by-name 标签**刷入。
+本包是**分区内容镜像**，不含 GPT；按你设备的 **by-name 标签**刷入。
 
-## 先预览、再确认（安全模式）
+---
+## Windows 10 (flash_w202ds.bat)
+1. 装好 **platform-tools（含 fastboot.exe）**：把 `fastboot.exe`/`adb.exe` 放到本 bundle 目录，或加入 `PATH`。
+2. 打开 cmd/PowerShell，`cd` 到解压后的 `bundle` 目录。
+3. 先预览（不刷）：
 ```
-unzip w202ds-flash-bundle.zip -d w202ds && cd w202ds/bundle
+flash_w202ds.bat --dry-run
+```
+4. 确认标签后刷写（输 YES）：
+```
+set BOOT_LABEL=boot_b
+set ROOTFS_LABEL=userdata
+flash_w202ds.bat
+```
+免交互：`flash_w202ds.bat -y`。额外分区：`set EXTRA=rootfs_a:rootfs.ext4` 再运行。
+- 脚本会：打印 镜像→分区 映射、`certutil/PowerShell` 校验 SHA256、检查 fastboot 设备、**需输入 YES**、失败给**回滚指引**。
+
+---
+## Linux / macOS (flash_w202ds.sh)
+```
 sha256sum -c SHA256SUMS.txt
-# 1) 只预览映射，不刷
 IMAGES=./images BOOT_LABEL=boot_b ROOTFS_LABEL=userdata sh flash_w202ds.sh --dry-run
-# 2) 确认标签后交互刷写（输 YES）
-BOOT_LABEL=boot_b ROOTFS_LABEL=userdata sh flash_w202ds.sh
-# 3) 额外分区映射：EXTRA="label:file ..."
-EXTRA="rootfs_a:rootfs.ext4" sh flash_w202ds.sh --dry-run
+BOOT_LABEL=boot_b ROOTFS_LABEL=userdata sh flash_w202ds.sh     # 输 YES
 ```
-- `--dry-run` 只打印映射/校验；`-y` 免交互；脚本在 SHA 校验失败、找不到设备、镜像缺失时**直接中止**。
-- 失败会打印**回滚指引**（A 槽兜底 / 回刷原厂 / EDL 恢复）。
 
+---
 ## 标签怎么找
 ```
 fastboot getvar all
@@ -30,7 +41,7 @@ adb shell ls -l /dev/block/by-name/
 ```
 
 ## 警告
-- 解锁 bootloader + 先备份（至少 boot_a/boot_b、userdata、modem/NV）；保留 EDL/原厂恢复手段。
+- 解锁 bootloader + 先备份(至少 boot_a/boot_b、userdata、modem/NV)；保留 EDL/原厂恢复手段。
 - A/B：只刷 `boot_b`，勿刷 `boot_a`。
-- `rootfs.ext4` 目标分区需 ≥ 其大小（约 3.0 GiB）。
-- 未真机验证；内容先核对再刷。
+- `rootfs.ext4` 目标分区需 ≥ 其大小(约 3.0 GiB)。
+- 未真机验证；先核对内容再刷。
