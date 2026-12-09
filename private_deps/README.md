@@ -1,5 +1,8 @@
 # private_deps/ — device inputs (git-ignored; CI skips when absent, validates when present)
 
+> **WiFi (WCN) firmware is PUBLIC, no dump needed.** It lives in `w202ds-linux/Devices/wcn/firmware/` (wcnmodem.bin, gnssmodem.bin, wifi_board_config*.ini, bt_configure_*.ini; see its manifest.json). The per-device Wi-Fi MAC is read at boot from the device `prodnv` partition — you do not need to supply it.
+
+
 This project builds everything public. A few inputs are **not** shipped here. Some
 are actually **public** in `w202ds-linux` (take them from there); the rest you dump
 from **your own device**. The CI strong-validates `private_deps/` when present.
