@@ -186,7 +186,7 @@ jobs:
         run: |
           git clone https://github.com/Yeamika/reimuks.git reimuks
           cd reimuks
-          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default branch"
+          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default"
           git submodule update --init --depth=1 devices/w202ds/kernel
           git -C devices/w202ds/kernel submodule update --init --depth=1 \
             kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
@@ -311,7 +311,8 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
             flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
             mmdebstrap debootstrap arch-test qemu-user-static binfmt-support debian-archive-keyring \
-            openssh-client fakeroot rsync cpio gzip xz-utils zstd
+            openssh-client fakeroot rsync cpio gzip xz-utils zstd \
+            meson ninja-build pkg-config libglib2.0-dev libglib2.0-dev-bin gettext xsltproc
 
       - name: Enable qemu-aarch64 binfmt
         run: |
@@ -323,7 +324,7 @@ jobs:
         run: |
           git clone https://github.com/Yeamika/reimuks.git reimuks
           cd reimuks
-          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default branch"
+          git checkout "$REIMUKS_REF" 2>/dev/null || echo "WARN: pinned REIMUKS_REF not usable, using default"
           git submodule update --init --depth=1 devices/w202ds/kernel
           git -C devices/w202ds/kernel submodule update --init --depth=1 \
             kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
@@ -335,8 +336,8 @@ jobs:
             echo "reimuks_ref=${REIMUKS_REF}"
             echo "reimuks_head=$(git -C reimuks rev-parse HEAD)"
             echo "w202ds_kernel=$(git -C reimuks/devices/w202ds/kernel rev-parse HEAD)"
-            echo "w202ds_kernel_src=$(git -C reimuks/devices/w202ds/kernel/kernel rev-parse HEAD 2>/dev/null || echo n/a)"
           } | tee versions.txt
+
       - name: Compute kernel runtime cache key
         id: kcache
         run: echo "krev=$(git -C reimuks/devices/w202ds/kernel/kernel rev-parse HEAD 2>/dev/null || echo unknown)" >> "$GITHUB_OUTPUT"
@@ -369,7 +370,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: rootfs.tar.gz
-          key: w202ds-debian-trixie-arm64-base-v2
+          key: w202ds-debian-trixie-arm64-base-v3
 
       - name: Build Debian trixie arm64 base rootfs (mmdebstrap)
         if: ${{ steps.baserestore.outputs.cache-hit != 'true' }}
@@ -377,7 +378,7 @@ jobs:
           set -x
           sudo mmdebstrap --architectures=arm64 --variant=minbase \
             --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-            --include=systemd,systemd-sysv,udev,dbus,iproute2,iputils-ping,openssh-server,ca-certificates,kmod,locales,tzdata,sudo,libsystemd-dev,libudev-dev,libc6-dev,linux-libc-dev \
+            --include=systemd,systemd-sysv,udev,dbus,iproute2,iputils-ping,openssh-server,ca-certificates,kmod,locales,tzdata,sudo,libsystemd-dev,libudev-dev,libc6-dev,linux-libc-dev,wpasupplicant,network-manager,wireless-regdb,iw,rfkill \
             trixie "$PWD/rootfs.tar.gz" http://deb.debian.org/debian
           ls -lh "$PWD/rootfs.tar.gz"
 
@@ -450,7 +451,6 @@ jobs:
           sudo ls -l rootfs/usr/libexec rootfs/usr/lib/firmware/w202ds/modem rootfs/var/lib/w202-modem/nv || true
 
       - name: Install android modem runtime from release + finalize modem config
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -458,9 +458,18 @@ jobs:
           STATE=rootfs/var/lib/w202ds/modem-runtime
           FWDIR=rootfs/usr/lib/firmware/w202ds/modem
           mkdir -p runtime_dl
-          gh release download runtime-v1 -R "${{ github.repository }}" -p 'android-runtime-state.tgz' -D runtime_dl --clobber || { echo "release download failed"; exit 0; }
+          REPO="${{ github.repository }}"
+          # Draft-safe download by asset id (works for draft releases; no need to publish).
+          RID=$(gh api "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name=="runtime-v1") | .id' | head -1)
+          if [ -z "$RID" ]; then echo "::warning::release runtime-v1 not present; skipping android-runtime staging"; exit 0; fi
+          AID=$(gh api "repos/$REPO/releases/$RID" --jq '.assets[] | select(.name=="android-runtime-state.tgz") | .id' | head -1)
+          if [ -z "$AID" ]; then echo "::warning::asset android-runtime-state.tgz not present; skipping"; exit 0; fi
+          gh api "repos/$REPO/releases/assets/$AID" -H 'Accept: application/octet-stream' > runtime_dl/android-runtime-state.tgz
+          if [ ! -s runtime_dl/android-runtime-state.tgz ]; then echo "::error::downloaded archive is empty"; exit 1; fi
+          echo "downloaded android-runtime-state.tgz: $(wc -c < runtime_dl/android-runtime-state.tgz) bytes"
           mkdir -p runtime_dl/ars
           tar xzf runtime_dl/android-runtime-state.tgz -C runtime_dl/ars
+          if [ ! -d runtime_dl/ars/android ]; then echo "::error::archive missing android/"; exit 1; fi
           sudo mkdir -p "$STATE/nv" "$FWDIR"
           [ -d runtime_dl/ars/android ] && sudo cp -a runtime_dl/ars/android "$STATE/"
           [ -f runtime_dl/ars/runtime-code.sha256 ] && sudo cp -a runtime_dl/ars/runtime-code.sha256 "$STATE/"
@@ -547,6 +556,145 @@ jobs:
           sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' rootfs/etc/ssh/sshd_config || true
           sudo install -d rootfs/etc/systemd/system/multi-user.target.wants
           sudo ln -sf /usr/lib/systemd/system/ssh.service rootfs/etc/systemd/system/multi-user.target.wants/ssh.service || true
+
+      - name: Prepare & install audio (firmware + userspace + enable service)
+        run: |
+          set -euxo pipefail
+          FW=reimuks/devices/w202ds/kernel/Devices/audio/firmware
+          AU=reimuks/devices/w202ds/kernel/Devices/audio/userspace
+          IN_DIR=rootfs/opt/w202ds-private/audio
+          AUDCP="$FW/stock-partitions/l_agdsp_a.img"
+          [ -f "$AUDCP" ] || AUDCP=private_deps/audio/l_agdsp_a.img
+          ACF="$IN_DIR/aw883xx_acf.bin"; XML="$IN_DIR/dsp_vbc.xml"
+          test -f "$AUDCP" || { echo "::error::missing AUDCP l_agdsp_a.img"; exit 1; }
+          if [ ! -f "$ACF" ] || [ ! -f "$XML" ]; then echo "::warning::audio private inputs (aw883xx_acf.bin / dsp_vbc.xml) absent; skipping audio firmware"; exit 0; fi
+          test -f "$FW/prepare.py" || { echo "::error::prepare.py missing"; exit 1; }
+          rm -rf audio_out && mkdir -p audio_out
+          python3 "$FW/prepare.py" --audcp "$AUDCP" --acf "$ACF" --dsp-vbc-xml "$XML" --param-id 0x4b --out audio_out
+          check(){ printf '%s  %s\n' "$2" "$1" | sha256sum -c - ; }
+          check audio_out/w202ds/agdsp.bin        517188f915ab86214de211d519ccd13ae4c31ed3bdfdeeff0d1e9e0dc399b445
+          check audio_out/aw88166_acf.bin         36173c4963efe4d3f580933bee544bb97754416550f874f67c9bb3894982c10b
+          check audio_out/w202ds/vbc-speaker.bin  9d766000e1bb0d8292e67c289a796f675c1615046a6d249811f4f82767cd3164
+          sudo mkdir -p rootfs/usr/lib/firmware/w202ds
+          sudo install -m0644 audio_out/w202ds/agdsp.bin        rootfs/usr/lib/firmware/w202ds/agdsp.bin
+          sudo install -m0644 audio_out/aw88166_acf.bin         rootfs/usr/lib/firmware/aw88166_acf.bin
+          sudo install -m0644 audio_out/w202ds/vbc-speaker.bin  rootfs/usr/lib/firmware/w202ds/vbc-speaker.bin
+          sudo install -m0644 audio_out/manifest.json           rootfs/usr/lib/firmware/w202ds/audio-manifest.json || true
+          if [ -d "$AU/rootfs" ]; then sudo cp -a "$AU/rootfs/." rootfs/ ; fi
+          if [ -f rootfs/usr/lib/systemd/system/w202-audio.service ]; then
+            sudo mkdir -p rootfs/etc/systemd/system/multi-user.target.wants
+            sudo ln -sf /usr/lib/systemd/system/w202-audio.service rootfs/etc/systemd/system/multi-user.target.wants/w202-audio.service
+          fi
+          echo "--- audio firmware ---"
+          sudo ls -l rootfs/usr/lib/firmware/w202ds/agdsp.bin rootfs/usr/lib/firmware/aw88166_acf.bin rootfs/usr/lib/firmware/w202ds/vbc-speaker.bin
+          sudo ls -l rootfs/usr/libexec/w202-audio-start 2>/dev/null || true
+
+      - name: Provide Debian archive keyring for reimuks apt
+        run: |
+          set -e
+          sudo apt-get update -qq || true
+          KEYOUT=reimuks/build/tools/root/usr/share/keyrings/debian-archive-keyring.gpg
+          mkdir -p "$(dirname "$KEYOUT")"
+          if sudo apt-get install -y debian-archive-keyring >/dev/null 2>&1 && [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+            cp /usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          else
+            cd /tmp
+            curl -fsSLO http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
+            echo "9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac  debian-archive-keyring_2025.1_all.deb" | sha256sum -c -
+            dpkg-deb -x debian-archive-keyring_2025.1_all.deb kr
+            cp kr/usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          fi
+          chmod 644 "$KEYOUT"
+          ls -l "$KEYOUT"
+
+      - name: Build ModemManager + w202ds plugin (cross target SDK; experimental)
+        id: mmbuild
+        continue-on-error: true
+        working-directory: reimuks
+        run: |
+          set -uxo pipefail
+          SDK="$PWD/mm-sdk"
+          python3 scripts/prepare_sdk.py --name modem --output "$SDK" --distribution debian/trixie \
+            libglib2.0-dev libgudev-1.0-dev libpolkit-gobject-1-dev libsystemd-dev libdbus-1-dev pkg-config || { echo "::warning::prepare_sdk failed"; exit 1; }
+          test -f "$SDK/arm64.ini" || { echo "::warning::cross file not generated"; exit 1; }
+          python3 devices/w202ds/kernel/Devices/modem/userspace/build-modemmanager.py \
+            --cross-file "$SDK/arm64.ini" --jobs "$(nproc)" || { echo "::warning::build-modemmanager failed"; exit 1; }
+          echo "ok=1" >> "$GITHUB_OUTPUT"
+          echo "--- MM stage ---"; find devices/w202ds/kernel/output/userspace/modem/rootfs -maxdepth 4 -type f 2>/dev/null | head -40 || true
+
+      - name: Install ModemManager into rootfs + enable service
+        if: ${{ steps.mmbuild.outputs.ok == '1' }}
+        run: |
+          set -euxo pipefail
+          STAGE=reimuks/devices/w202ds/kernel/output/userspace/modem/rootfs
+          test -d "$STAGE" || { echo "::error::ModemManager stage missing"; exit 1; }
+          sudo cp -a "$STAGE/." rootfs/
+          sudo mkdir -p rootfs/etc/systemd/system/multi-user.target.wants
+          MMBIN=""
+          for c in opt/w202ds/modemmanager/sbin/ModemManager opt/w202ds/modemmanager/bin/ModemManager usr/sbin/ModemManager usr/bin/ModemManager; do
+            if [ -f "rootfs/$c" ]; then MMBIN="/$c"; break; fi
+          done
+          if [ -n "$MMBIN" ]; then
+            printf '[Unit]\nDescription=ModemManager (W202DS)\nAfter=dbus.service\n\n[Service]\nType=dbus\nBusName=org.freedesktop.ModemManager1\nExecStart=%s\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n' "$MMBIN" | sudo tee rootfs/etc/systemd/system/modemmanager.service >/dev/null
+            sudo ln -sf /etc/systemd/system/modemmanager.service rootfs/etc/systemd/system/multi-user.target.wants/modemmanager.service
+            echo "enabled modemmanager.service -> $MMBIN"
+          else
+            echo "::warning::ModemManager binary not found in stage; unit not created"
+          fi
+          echo "--- MM installed ---"; sudo find rootfs/opt/w202ds/modemmanager -maxdepth 3 -type f 2>/dev/null | head || true
+
+      - name: Install WCN firmware + userspace (Wi-Fi/BT/GNSS)
+        run: |
+          set -euxo pipefail
+          WCN=reimuks/devices/w202ds/kernel/Devices/wcn
+          FW="$WCN/firmware"; AU="$WCN/userspace"
+          python3 - "$FW" <<'PY'
+          import hashlib,json,os,sys
+          fw=sys.argv[1]; man=json.load(open(os.path.join(fw,'manifest.json')))
+          bad=0
+          def walk(o):
+              global bad
+              if isinstance(o,list):
+                  for v in o: walk(v)
+              elif isinstance(o,dict):
+                  if o.get('sha256') and o.get('bytes') and o.get('path'):
+                      name=os.path.basename(o['path']); fp=os.path.join(fw,name)
+                      if not os.path.isfile(fp) or os.path.getsize(fp)!=int(o['bytes']) or hashlib.sha256(open(fp,'rb').read()).hexdigest()!=o['sha256']:
+                          print('BAD/MISSING',name); bad+=1
+                  for v in o.values(): walk(v)
+          walk(man); print('WCN firmware verify bad=',bad); sys.exit(1 if bad else 0)
+          PY
+          sudo mkdir -p rootfs/usr/lib/firmware
+          for f in gnssmodem.bin wcnmodem.bin wifi_board_config.ini wifi_board_config_ab.ini bt_configure_pskey.ini bt_configure_rf.ini; do
+            sudo install -m0644 "$FW/$f" "rootfs/usr/lib/firmware/$f"
+          done
+          if [ -d "$AU/rootfs" ]; then sudo cp -a "$AU/rootfs/." rootfs/ ; fi
+          ( make -C "$AU" install DESTDIR="$PWD/rootfs" FIRMWARE="$FW" PYTHON=python3 CROSS_COMPILE=aarch64-linux-gnu- ) || echo "::warning::wcn userspace full install partial (Wi-Fi core still installed)"
+          for svc in w202-wifi.service w202-wcn-reopen.service w202-bluetooth.service; do
+            if [ -f "rootfs/usr/lib/systemd/system/$svc" ]; then
+              sudo mkdir -p rootfs/etc/systemd/system/multi-user.target.wants
+              sudo ln -sf "/usr/lib/systemd/system/$svc" "rootfs/etc/systemd/system/multi-user.target.wants/$svc"
+            fi
+          done
+          echo "--- wcn firmware ---"; sudo ls -l rootfs/usr/lib/firmware/wcnmodem.bin rootfs/usr/lib/firmware/wifi_board_config.ini
+          sudo ls -l rootfs/usr/libexec/w202-wifi-start 2>/dev/null || true
+
+      - name: Enable NetworkManager (WiFi networking)
+        run: |
+          set -euxo pipefail
+          sudo mkdir -p rootfs/etc/systemd/system/multi-user.target.wants rootfs/etc/wpa_supplicant
+          for svc in NetworkManager.service NetworkManager-dispatcher.service; do
+            if [ -f "rootfs/usr/lib/systemd/system/$svc" ]; then
+              sudo ln -sf "/usr/lib/systemd/system/$svc" "rootfs/etc/systemd/system/multi-user.target.wants/$svc"
+            fi
+          done
+          if [ -f rootfs/usr/lib/systemd/system/ModemManager.service ]; then
+            sudo ln -sf /dev/null rootfs/etc/systemd/system/ModemManager.service
+            echo "masked Debian ModemManager.service (using custom /opt MM)"
+          fi
+          printf 'country=CN\nctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\n' | sudo tee rootfs/etc/wpa_supplicant/wpa_supplicant.conf >/dev/null
+          sudo test -x rootfs/usr/sbin/wpa_supplicant && echo "wpa_supplicant OK" || echo "::warning::wpa_supplicant missing"
+          sudo ls -l rootfs/usr/sbin/wpa_supplicant rootfs/usr/sbin/iw rootfs/usr/sbin/rfkill 2>/dev/null || true
 
       - name: Repack rootfs and write manifest
         run: |
