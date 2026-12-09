@@ -1,54 +1,47 @@
-# private_deps/ — you supply these (excluded from git)
+# private_deps/ — device inputs (git-ignored; CI skips when absent, validates when present)
 
-This project builds everything that is public. A few **per-device private
-artifacts** cannot be redistributed; you must dump them from **your own device**
-and drop them here. The CI strongly validates them when present, and safely
-skips the private-dependent steps when absent.
+This project builds everything public. A few inputs are **not** shipped here. Some
+are actually **public** in `w202ds-linux` (take them from there); the rest you dump
+from **your own device**. The CI strong-validates `private_deps/` when present.
 
-## Required layout
+## 1) Public — take from `Yeamika/w202ds-linux` (branch `6.18.35`), verify against its `manifest.json`
+| what | path in w202ds-linux | bytes |
+|---|---|---|
+| modem fw A | `Devices/modem/firmware/stock-partitions/nr_modem_a.img` | 52,428,800 |
+| modem fw A | `Devices/modem/firmware/stock-partitions/nr_phy_a.img` | 52,428,800 |
+| pm_sys A | `Devices/modem/firmware/stock-partitions/pm_sys_a.img` | 1,048,576 |
+| CH fw A | `Devices/sensorhub/firmware/stock-partitions/ch_sys_a.img` | 16,777,216 |
+| AUDCP audio | `Devices/audio/firmware/stock-partitions/l_agdsp_a.img` | 6,291,456 |
 
+Verify each file's SHA-256/bytes against the sibling `manifest.json`. These are
+**stock partition containers**; per upstream, use the project's prepare/loader
+(`Devices/audio/firmware/prepare.py`, modem runtime) rather than assuming they are
+ready `request_firmware` inputs.
+
+## 2) Must dump from YOUR OWN device (not public)
+- **Modem NV (full partition)**: `nr_fixnv1_a.img` 52,428,800 · `nr_fixnv2_a.img` 52,428,800 · `nr_runtimenv1.img` 57,671,680 · `nr_runtimenv2.img` 57,671,680
+- **`nr_deltanv_a.img`** 1,048,576 (private input, not public)
+- **Audio**: `aw883xx_acf.bin` (from `vendor_a:/firmware/aw883xx_acf.bin`), `dsp_vbc.xml` (from `odm_a:/etc/audio_params/sprd/dsp_vbc.xml`), `param_id=0x404b0000` (from `audio.primary.whale.so` HAL table)
+
+Dump NV with [`../tools/redump_modem_nv.sh`](../tools/redump_modem_nv.sh) / `.bat` (spd_dump, EDL, full-partition sizes). Extract ACF/XML by unpacking the stock `super` image (vendor/odm) with `lpunpack`.
+
+> Upstream references: `Devices/modem/userspace/RUNTIME.md`, `Devices/modem/firmware/README.md` + `manifest.json`, `Devices/sensorhub/firmware/manifest.json`, `Devices/audio/firmware/README.md` + `manifest.json`. Upstream documents the **contract** (names/sizes/permissions/SHA) and states the private ones "必须从目标设备的可信输入准备"; it does **not** ship a step-by-step dump tool.
+
+## 3) Generate yourself
+SSH keys, `passkey`, `rexed` server/client certs, desktop preferences.
+
+## Layout
 ```
 private_deps/
   SHA256SUMS.txt
-  modem/firmware/
-    nr_modem_a.img        # 52,428,800
-    nr_phy_a.img          # 52,428,800
-    pm_sys_a.img          #  1,048,576
-    ch_sys_a.img          # 16,777,216
-    nr_deltanv_a.img      #  1,048,576
-  modem/nv/
-    nr_fixnv1_a.img       # 52,428,800  (full partition)
-    nr_fixnv2_a.img       # 52,428,800
-    nr_runtimenv1.img     # 57,671,680
-    nr_runtimenv2.img     # 57,671,680
-  audio/
-    l_agdsp_a.img         #  6,291,456  (optional; may be rejected if SHA not whitelisted)
-  android-cmdline-A.txt   # optional
+  modem/firmware/{nr_modem_a,nr_phy_a,pm_sys_a,ch_sys_a,nr_deltanv_a}.img
+  modem/nv/{nr_fixnv1_a,nr_fixnv2_a,nr_runtimenv1,nr_runtimenv2}.img
+  audio/{l_agdsp_a.img, aw883xx_acf.bin, dsp_vbc.xml}   # optional
+  android-cmdline-A.txt                                  # optional
 ```
 
 ## SHA256SUMS.txt format
+`<sha256>   <size_bytes>   <relative/path>` (three columns; Windows backslashes accepted). CI checks sha+size and requires the 9 critical modem firmware/NV files.
 
-Three columns, relative paths (Windows backslashes are accepted):
-
-```
-<sha256>       <size_bytes>  modem\firmware\nr_modem_a.img
-<sha256>       <size_bytes>  modem\nv\nr_fixnv1_a.img
-```
-
-The workflow's **"Validate private deps (SHA256 + sizes, strong)"** step parses
-this file, checks every file's SHA-256 **and** size, and requires the 9 critical
-modem firmware/NV files. Any mismatch fails the build.
-
-## How to obtain
-
-- These are **per-device** modem firmware + NV (IMEI/EFS/calibration) and audio
-  DSP firmware. Dump them from your own W202DS stock firmware / partitions with
-  `spd_dump` (EDL). See `../docs/ARCHITECTURE.md`.
-- NV must be **full partition** images. Re-dump with
-  [`../tools/redump_modem_nv.sh`](../tools/redump_modem_nv.sh) (or `.bat`).
-- Regenerate `SHA256SUMS.txt` after dumping (sha256 + size + relative path).
-
-## Legal / safety
-
-Only use firmware/NV from hardware you own. NV/IMEI are personal data; do not
-commit or redistribute them. `.gitignore` already excludes them.
+## Legal
+Only use firmware/NV from hardware you own. NV/IMEI are personal data — never commit or redistribute. `.gitignore` excludes `*.img` and `SHA256SUMS.txt`.
