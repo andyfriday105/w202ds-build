@@ -243,6 +243,31 @@ jobs:
           python3 reimuks.py --board w202ds \
             --target kernel initramfs efi --jobs "$(nproc)"
 
+      - name: Build ESP image (FAT32, 512 MiB)
+        working-directory: reimuks
+        run: |
+          set -a
+          . build/boot-tools/env.sh
+          set +a
+          ESPTREE=$(find build/boards/w202ds -type d -name ESP 2>/dev/null | head -1)
+          if [ -z "$ESPTREE" ]; then echo "::error::ESP tree not found (efi stage output missing)"; exit 1; fi
+          echo "ESP tree: $ESPTREE"
+          find "$ESPTREE/EFI" -maxdepth 3 -name '*.efi' -print | sort || true
+          HT="$PWD/host-esp-tools"
+          mkdir -p "$HT"
+          ln -sf /usr/sbin/mkfs.fat "$HT/mkfs.fat"
+          ln -sf /usr/sbin/fsck.fat "$HT/fsck.fat"
+          ln -sf /usr/bin/mcopy "$HT/mcopy"
+          ln -sf /usr/bin/mtype "$HT/mtype"
+          ls -l "$HT"
+          python3 reimuks.py --board w202ds --target esp --esp-tree "$ESPTREE" --esp-size-mib 512 --esp-tools "$HT"
+          ls -lh build/boards/w202ds/artifacts/esp.img
+          python3 - <<'PY'
+          import json,glob
+          j=glob.glob('build/boards/w202ds/artifacts/esp.img.json')
+          print(open(j[0]).read()[:400] if j else 'no esp.img.json')
+          PY
+
       - name: Build UEFI FD + full firmware (requires uboot-mod.bin)
         if: ${{ hashFiles('assets/uboot-mod.bin', 'uboot-mod.bin', 'uboot_a.bin') != '' }}
         working-directory: reimuks
@@ -862,6 +887,8 @@ jobs:
           else echo "::error::no rootfs artifact"; exit 1; fi
           for pat in uboot-b-uefi.img w202ds.fd ramboot.img; do f=$(find arts -type f -name "$pat" | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true; done
           f=$(find arts -type f -name '*.cpio.lz4' | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true
+          f=$(find arts -type f -name 'esp.img' | head -1 || true); [ -n "$f" ] && cp "$f" bundle/images/ || true
+          d=$(find arts -type d -name ESP | head -1 || true); [ -n "$d" ] && cp -a "$d" bundle/ESP || true
           cp tools/flash_w202ds.sh bundle/ 2>/dev/null || true
           cp tools/flash_w202ds.bat bundle/ 2>/dev/null || true
           cp tools/README_flash.md bundle/ 2>/dev/null || true
