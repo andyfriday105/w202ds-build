@@ -26,3 +26,6 @@ DISK=/dev/block/sda ANDROID_GIB=40 LINUX_GIB=64 ESP_MIB=512 sh tools/partition_w
 - linux partition <- `w202ds-rootfs.ext4` (dd or fastboot).
 - `uboot_b` <- `uboot-b-uefi.img` (EDL/spd_dump).
 - Put the new rootfs PARTUUID into DT `/chosen/pj4edk2,root-partuuid` or kernel cmdline `root=PARTUUID=...`.
+
+## Fastboot-bootable partition ramdisk (no TWRP)
+See `docs/PARTITION_BOOT.md` for building `w202ds-partition-boot.img` and using it from Windows 10 to repartition the eMMC.
