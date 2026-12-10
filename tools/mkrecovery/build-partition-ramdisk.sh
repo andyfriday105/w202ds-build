@@ -9,10 +9,9 @@ set -euo pipefail
 KERNEL=${KERNEL:-Image}; OUT=${OUT:-w202ds-partition-boot.img}; WORK=${WORK:-$PWD/recovery-work}; REL=${REL:-trixie}
 [ -f "$KERNEL" ] || { echo "ERROR: KERNEL image not found: $KERNEL"; exit 1; }
 rm -rf "$WORK"; mkdir -p "$WORK/root"
-sudo debootstrap --arch=arm64 --foreign --variant=minbase "$REL" "$WORK/root" http://deb.debian.org/debian
-sudo cp /usr/bin/qemu-aarch64-static "$WORK/root/usr/bin/" 2>/dev/null || true
-sudo chroot "$WORK/root" /debootstrap/debootstrap --second-stage
-sudo chroot "$WORK/root" bash -c "echo 'deb http://deb.debian.org/debian $REL main' >/etc/apt/sources.list && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gdisk parted e2fsprogs dosfstools util-linux busybox-static kmod"
+sudo mmdebstrap --architectures=arm64 --variant=minbase --components=main \
+  --include=gdisk,parted,e2fsprogs,dosfstools,util-linux,busybox-static,kmod \
+  trixie "$WORK/root" http://deb.debian.org/debian
 sudo tee "$WORK/root/init" >/dev/null <<'INIT'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
