@@ -49,7 +49,7 @@ INIT
 sudo chmod +x "$WORK/root/init"
 sudo rm -f "$WORK/root/usr/bin/qemu-aarch64-static" 2>/dev/null || true
 sudo rm -rf "$WORK/root/debootstrap" 2>/dev/null || true
-( cd "$WORK/root" && sudo find . | cpio -o -H newc --owner 0:0 2>/dev/null | gzip -9 ) > "$WORK/ramdisk.cpio.gz"
+( cd "$WORK/root" && sudo find . | sudo cpio -o -H newc --owner 0:0 | gzip -9 ) > "$WORK/ramdisk.cpio.gz"
 CMDLINE="console=tty0 console=ttyGS0,115200"
 if command -v mkbootimg >/dev/null 2>&1; then
   mkbootimg --kernel "$KERNEL" --ramdisk "$WORK/ramdisk.cpio.gz" --cmdline "$CMDLINE" -o "$OUT"
