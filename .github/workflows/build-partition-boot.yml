@@ -1,0 +1,68 @@
+name: build-partition-boot
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: "Run id (in THIS repo) that has the w202ds-kernel-image-dtb artifact. Required."
+        type: string
+        default: ""
+concurrency:
+  group: build-partition-boot-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  partitionboot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 ca-certificates \
+            mmdebstrap arch-test qemu-user-static binfmt-support debian-archive-keyring cpio gzip xz-utils zstd \
+            abootimg mtools dosfstools e2fsprogs kmod
+      - name: Enable qemu-aarch64 binfmt
+        run: |
+          (sudo systemctl restart systemd-binfmt || true) 2>/dev/null
+          (sudo update-binfmts --enable qemu-aarch64 || true) 2>/dev/null
+          ls /proc/sys/fs/binfmt_misc/ | grep -i aarch64 || echo "WARN: binfmt not registered"
+      - name: Download kernel Image artifact (from given run)
+        uses: actions/download-artifact@v4
+        with:
+          name: w202ds-kernel-image-dtb
+          path: kin
+          run-id: ${{ inputs.kernel_run_id }}
+          github-token: ${{ github.token }}
+      - name: Locate kernel Image
+        id: img
+        run: |
+          IMG=$(find kin -type f -name Image | head -1)
+          if [ -z "$IMG" ]; then echo "::error::kernel Image not found in artifact"; exit 1; fi
+          echo "image=$IMG" >> "$GITHUB_OUTPUT"; ls -lh "$IMG"
+      - name: Build partition ramdisk boot.img
+        run: |
+          set -eux
+          KERNEL="${{ steps.img.outputs.image }}" OUT="$PWD/w202ds-partition-boot.img" bash tools/mkrecovery/build-partition-ramdisk.sh
+          ls -lh w202ds-partition-boot.img
+      - name: Upload partition-boot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-partition-boot
+          path: |
+            w202ds-partition-boot.img
+            tools/README_partition.md
+          if-no-files-found: error
+          retention-days: 14
