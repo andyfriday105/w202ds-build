@@ -10,6 +10,7 @@ KERNEL=${KERNEL:-Image}; OUT=${OUT:-w202ds-partition-boot.img}; WORK=${WORK:-$PW
 [ -f "$KERNEL" ] || { echo "ERROR: KERNEL image not found: $KERNEL"; exit 1; }
 rm -rf "$WORK"; mkdir -p "$WORK/root"
 sudo mmdebstrap --architectures=arm64 --variant=minbase --components=main \
+  --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
   --include=gdisk,parted,e2fsprogs,dosfstools,util-linux,busybox-static,kmod \
   trixie "$WORK/root" http://deb.debian.org/debian
 sudo tee "$WORK/root/init" >/dev/null <<'INIT'
