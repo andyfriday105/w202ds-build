@@ -77,3 +77,25 @@ DATA LOSS: userdata (shared by A/B) is recreated.
   pass a fresh `kernel_run_id` that still has `w202ds-kernel-image-dtb`.
 - Console is USB CDC-ACM serial (no adbd). If you prefer `adb shell`, the ramdisk would need adbd added.
 - Not hardware-tested; verify everything on your own unit; keep EDL recovery ready.
+
+## 7. Generate a BOOTABLE esp.img on arm64 Linux (script)
+`tools/mk-esp.sh` wraps the original-project steps (boot_bundle -> add loader -> esp.py) and works on any
+Linux (arm64 or x86_64; tools are userspace-only, no device needed).
+
+Requirements: `python3 dosfstools mtools` (provides mkfs.fat/mcopy/mtype/fsck.fat).
+
+```
+REIMUKS=/path/to/reimuks \
+IMAGE=Image INITRD=initramfs-arm64.cpio.lz4 DTB=w202ds-server.dtb \
+LOADER=ESP/EFI/DebianServer/bootaa64.efi \
+ROOT_PARTUUID=$(blkid -s PARTUUID -o value /dev/block/by-name/rootfs) \
+PROFILE=server ESP_SIZE_MIB=512 OUT=esp.img \
+sh tools/mk-esp.sh
+```
+What it does:
+1. `scripts/boot_bundle.py --root-partuuid <UUID> ...` -> `EFI/<Profile>/{Image,initramfs.cpio.lz4,board.dtb,payload.bin,linuxboot.conf}` (linuxboot.conf has `root-partuuid=<UUID>`).
+2. copies the matching LinuxBoot `bootaa64.efi` into `EFI/<Profile>/bootaa64.efi` (and `EFI/BOOT/BOOTAA64.EFI`).
+3. `scripts/esp.py` -> FAT32 `esp.img` (mkfs.fat + mcopy + fsck.fat + readback SHA verify).
+
+Then flash: `fastboot flash <esp_label> esp.img` (or dd) to your ESP(FAT32) partition.
+After repartition the PARTUUID changes -> re-run this script with the NEW UUID (or pass `root=PARTUUID=` on cmdline instead).
