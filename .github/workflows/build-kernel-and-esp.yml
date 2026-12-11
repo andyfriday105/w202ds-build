@@ -1,0 +1,149 @@
+name: build-kernel-and-esp
+on:
+  workflow_dispatch:
+    inputs:
+      root_partuuid:
+        description: "GPT PARTUUID of the target rootfs partition"
+        type: string
+        required: true
+      profile:
+        description: "server | kde | gnome"
+        type: choice
+        default: server
+        options: [server, kde, gnome]
+      esp_size_mib:
+        description: "ESP FAT32 image size in MiB"
+        type: string
+        default: "512"
+      release_tag:
+        description: "Release tag to publish (blank = auto)"
+        type: string
+        required: false
+        default: ""
+concurrency:
+  group: build-kernel-and-esp-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+      - name: Install dependencies (EDK2/UEFI + ESP + kernel)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            gcc g++ make curl \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            uuid-dev mtools dosfstools lz4 e2fsprogs \
+            debootstrap qemu-user-static binfmt-support rsync cpio gzip xz-utils zstd
+      - name: Install rustup (PocketJS)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Clone reimuks (selective submodules; public)
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git submodule update --init --depth=1 devices/w202ds/kernel
+          git -C devices/w202ds/kernel submodule update --init --depth=1 \
+            kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
+          git submodule update --init --depth=1 devices/w202ds/boot
+          git -C devices/w202ds/boot submodule update --init --depth=1 \
+            components/edk2-ums9620 components/pj4edk2 pocketjs4edk2_uefi/efi/LinuxBoot/common || true
+          git -C devices/w202ds/boot/components/edk2-ums9620 submodule update --init --depth=1 --recursive edk2 || true
+          git -C devices/w202ds/boot/components/pj4edk2 submodule update --init --depth=1 \
+            vendor/pocketjs vendor/edk2-libc || true
+      - name: Provide Debian archive keyring for reimuks apt
+        run: |
+          set -e
+          KEYOUT=reimuks/build/tools/root/usr/share/keyrings/debian-archive-keyring.gpg
+          mkdir -p "$(dirname "$KEYOUT")"
+          if sudo apt-get install -y debian-archive-keyring >/dev/null 2>&1 && [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+            cp /usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          else
+            cd /tmp
+            curl -fsSLO http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
+            echo "9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac  debian-archive-keyring_2025.1_all.deb" | sha256sum -c -
+            dpkg-deb -x debian-archive-keyring_2025.1_all.deb kr
+            cp kr/usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          fi
+          chmod 644 "$KEYOUT"
+      - name: Provision build toolchain + EDK2 BaseTools + Rust
+        working-directory: reimuks
+        run: |
+          mkdir -p build/compiler/root
+          python3 -c "import json; p='config/build-tools.json'; d=json.load(open(p)); [d['packages'].append(x) for x in ('libc6-dev-arm64-cross','linux-libc-dev-arm64-cross') if x not in d['packages']]; json.dump(d,open(p,'w'),indent=2)"
+          python3 scripts/prepare_boot_tools.py
+      - name: Build kernel Image + initramfs + EFI loaders (consistent set)
+        working-directory: reimuks
+        run: |
+          set -a; . build/boot-tools/env.sh; set +a
+          python3 reimuks.py --board w202ds --target kernel initramfs efi --jobs "$(nproc)"
+      - name: Resolve ESP inputs (Image/initramfs/loader/dtb)
+        run: |
+          set -euxo pipefail
+          IMAGE=$(find reimuks -path '*/arch/arm64/boot/Image' -type f 2>/dev/null | head -1 || true)
+          [ -n "$IMAGE" ] || { echo "::error::kernel Image not found"; exit 1; }
+          INITRD=$(find reimuks -name '*.cpio.lz4' -type f 2>/dev/null | head -1 || true)
+          [ -n "$INITRD" ] || { echo "::error::initramfs not found"; exit 1; }
+          case "${{ inputs.profile }}" in server) PD=DebianServer;; kde) PD=DebianKDE;; gnome) PD=DebianGNOME;; *) PD=DebianServer;; esac
+          LOADER=$(find reimuks -path "*/EFI/$PD/bootaa64.efi" -type f 2>/dev/null | head -1 || true)
+          [ -n "$LOADER" ] || LOADER=$(find reimuks -name bootaa64.efi -type f 2>/dev/null | head -1 || true)
+          [ -n "$LOADER" ] || { echo "::error::bootaa64.efi loader not found"; exit 1; }
+          DTB=$(find reimuks -name '*.dtb' -type f 2>/dev/null | head -1 || true)
+          if [ -z "$DTB" ]; then
+            git clone --depth=1 --branch 6.18.35 https://github.com/Yeamika/w202ds-linux.git ws
+            dtc -I dts -O dtb -o board.dtb ws/devicetree/w202ds-server.dts
+            DTB="$PWD/board.dtb"
+          fi
+          { echo "IMAGE=$IMAGE"; echo "INITRD=$INITRD"; echo "DTB=$DTB"; echo "LOADER=$LOADER"; } >> "$GITHUB_ENV"
+          ls -lh "$IMAGE" "$INITRD" "$DTB" "$LOADER"
+      - name: Build bootable esp.img
+        run: |
+          set -eux
+          REIMUKS="$PWD/reimuks" IMAGE="$IMAGE" INITRD="$INITRD" DTB="$DTB" LOADER="$LOADER" \
+            ROOT_PARTUUID="${{ inputs.root_partuuid }}" PROFILE="${{ inputs.profile }}" \
+            ESP_SIZE_MIB="${{ inputs.esp_size_mib }}" OUT="$PWD/esp.img" \
+            sh tools/mk-esp.sh
+      - name: Collect publish files
+        run: |
+          cp "$IMAGE" Image
+          cp "$DTB" board.dtb
+          cp "$INITRD" initramfs-arm64.cpio.lz4
+          cp "$LOADER" bootaa64.efi
+          {
+            echo "root_partuuid=${{ inputs.root_partuuid }}"
+            echo "profile=${{ inputs.profile }}"
+            echo "esp_size_mib=${{ inputs.esp_size_mib }}"
+            echo "kernel_image=$IMAGE"
+          } > build-info.txt
+          sha256sum esp.img Image board.dtb initramfs-arm64.cpio.lz4 bootaa64.efi >> build-info.txt || true
+          cat build-info.txt
+      - name: Publish Release (esp.img + Image + dtb + initramfs + loader)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          TAG="${{ inputs.release_tag }}"
+          [ -n "$TAG" ] || TAG="kernelesp-$(echo '${{ inputs.root_partuuid }}' | cut -c1-8)-$(date -u +%Y%m%d%H%M%S)"
+          gh release create "$TAG" \
+            esp.img Image board.dtb initramfs-arm64.cpio.lz4 bootaa64.efi build-info.txt \
+            --title "W202DS kernel+esp ($TAG)" \
+            --notes "root_partuuid=${{ inputs.root_partuuid }} profile=${{ inputs.profile }} esp_size_mib=${{ inputs.esp_size_mib }}" \
+            --repo "$GITHUB_REPOSITORY"
+          echo "RELEASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
