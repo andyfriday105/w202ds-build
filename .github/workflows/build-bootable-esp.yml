@@ -1,0 +1,123 @@
+name: build-bootable-esp
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run id with w202ds-boot-initramfs (Image / initramfs / bootaa64.efi loader)"
+        type: string
+        required: true
+        default: "48244875769"
+      dtb_run_id:
+        description: "Run id with w202ds-kernel-image-dtb (dtb; also fallback Image). Leave default if unsure."
+        type: string
+        required: false
+        default: "48460768528"
+      root_partuuid:
+        description: "GPT PARTUUID of the target rootfs partition"
+        type: string
+        required: true
+      profile:
+        description: "server | kde | gnome"
+        type: choice
+        default: server
+        options: [server, kde, gnome]
+      esp_size_mib:
+        description: "ESP FAT32 image size in MiB"
+        type: string
+        default: "512"
+concurrency:
+  group: build-bootable-esp-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  esp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 dosfstools mtools device-tree-compiler git ca-certificates
+      - name: Download boot artifact (Image/initramfs/loader) from source run
+        uses: actions/download-artifact@v4
+        with:
+          name: w202ds-boot-initramfs
+          path: boot
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download kernel-dtb artifact (dtb; fallback Image) from dtb run
+        uses: actions/download-artifact@v4
+        with:
+          name: w202ds-kernel-image-dtb
+          path: kin
+          run-id: ${{ inputs.dtb_run_id }}
+          github-token: ${{ github.token }}
+        continue-on-error: true
+      - name: Resolve ESP inputs
+        run: |
+          set -euxo pipefail
+          echo "=== boot files ==="; find boot -type f 2>/dev/null | sort | head -200 || true
+          echo "=== kin files ==="; find kin -type f 2>/dev/null | sort | head -100 || true
+          IMAGE=$(find boot kin -type f -name Image 2>/dev/null | head -1 || true)
+          [ -n "$IMAGE" ] || { echo "::error::kernel Image not found in run artifacts"; exit 1; }
+          INITRD=$(find boot -type f -name '*.cpio.lz4' 2>/dev/null | head -1 || true)
+          [ -n "$INITRD" ] || { echo "::error::initramfs cpio.lz4 not found"; exit 1; }
+          case "${{ inputs.profile }}" in
+            server) PD=DebianServer;; kde) PD=DebianKDE;; gnome) PD=DebianGNOME;; *) PD=DebianServer;;
+          esac
+          LOADER=$(find boot -type f -path "*/EFI/$PD/bootaa64.efi" 2>/dev/null | head -1 || true)
+          [ -n "$LOADER" ] || LOADER=$(find boot -type f -name bootaa64.efi 2>/dev/null | head -1 || true)
+          [ -n "$LOADER" ] || { echo "::error::bootaa64.efi loader not found"; exit 1; }
+          DTB=$(find kin boot -type f -name '*.dtb' 2>/dev/null | head -1 || true)
+          if [ -z "$DTB" ]; then
+            git clone --depth=1 --branch 6.18.35 https://github.com/Yeamika/w202ds-linux.git ws
+            dtc -I dts -O dtb -o board.dtb ws/devicetree/w202ds-server.dts
+            DTB="$PWD/board.dtb"
+          fi
+          [ -f "$DTB" ] || { echo "::error::dtb not found"; exit 1; }
+          { echo "IMAGE=$IMAGE"; echo "INITRD=$INITRD"; echo "DTB=$DTB"; echo "LOADER=$LOADER"; } >> "$GITHUB_ENV"
+          echo "--- resolved ---"; ls -lh "$IMAGE" "$INITRD" "$DTB" "$LOADER"
+      - name: Clone reimuks (boot_bundle.py + esp.py)
+        run: git clone --depth=1 https://github.com/Yeamika/reimuks.git reimuks
+      - name: Build bootable esp.img
+        run: |
+          set -eux
+          REIMUKS="$PWD/reimuks" IMAGE="$IMAGE" INITRD="$INITRD" DTB="$DTB" LOADER="$LOADER" \
+            ROOT_PARTUUID="${{ inputs.root_partuuid }}" PROFILE="${{ inputs.profile }}" \
+            ESP_SIZE_MIB="${{ inputs.esp_size_mib }}" OUT="$PWD/esp.img" \
+            sh tools/mk-esp.sh
+      - name: Write build info
+        run: |
+          {
+            echo "source_run_id=${{ inputs.source_run_id }}"
+            echo "dtb_run_id=${{ inputs.dtb_run_id }}"
+            echo "root_partuuid=${{ inputs.root_partuuid }}"
+            echo "profile=${{ inputs.profile }}"
+            echo "esp_size_mib=${{ inputs.esp_size_mib }}"
+            echo "kernel_image=$IMAGE"
+            echo "kernel_release=$(basename "$(dirname "$(dirname "$(dirname "$IMAGE")")")" )"
+          } > build-info.txt
+          sha256sum esp.img >> build-info.txt || true
+          cat build-info.txt
+      - name: Upload bootable esp artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-bootable-esp
+          path: |
+            esp.img
+            build-info.txt
+          if-no-files-found: error
+          retention-days: 14
