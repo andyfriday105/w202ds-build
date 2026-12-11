@@ -116,9 +116,16 @@ jobs:
       - name: Build bootable esp.img
         run: |
           set -eux
+          # Force HOST dosfstools/mtools (avoid cross arm64 mkfs.fat from reimuks boot-tools PATH)
+          mkdir -p hosttools
+          ln -sf "$(command -v mkfs.fat || echo /usr/sbin/mkfs.fat)" hosttools/mkfs.fat
+          ln -sf "$(command -v fsck.fat || echo /usr/sbin/fsck.fat)" hosttools/fsck.fat
+          ln -sf "$(command -v mcopy || echo /usr/bin/mcopy)" hosttools/mcopy
+          ln -sf "$(command -v mtype || echo /usr/bin/mtype)" hosttools/mtype
+          ls -l hosttools
           REIMUKS="$PWD/reimuks" IMAGE="$IMAGE" INITRD="$INITRD" DTB="$DTB" LOADER="$LOADER" \
             ROOT_PARTUUID="${{ inputs.root_partuuid }}" PROFILE="${{ inputs.profile }}" \
-            ESP_SIZE_MIB="${{ inputs.esp_size_mib }}" OUT="$PWD/esp.img" \
+            ESP_SIZE_MIB="${{ inputs.esp_size_mib }}" OUT="$PWD/esp.img" HOST_ESP_TOOLS="$PWD/hosttools" \
             sh tools/mk-esp.sh
       - name: Collect publish files
         run: |
