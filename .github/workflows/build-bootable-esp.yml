@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
-      contents: read
+      contents: write
       actions: read
     steps:
       - uses: actions/checkout@v4
@@ -112,12 +112,15 @@ jobs:
           } > build-info.txt
           sha256sum esp.img >> build-info.txt || true
           cat build-info.txt
-      - name: Upload bootable esp artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: w202ds-bootable-esp
-          path: |
-            esp.img
-            build-info.txt
-          if-no-files-found: error
-          retention-days: 14
+      - name: Publish esp.img to a Release (artifact quota independent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          TAG="esp-$(echo '${{ inputs.root_partuuid }}' | cut -c1-8)-$(date -u +%Y%m%d%H%M%S)"
+          gh release create "$TAG" esp.img build-info.txt \
+            --title "W202DS bootable ESP ($TAG)" \
+            --notes "source_run_id=${{ inputs.source_run_id }} dtb_run_id=${{ inputs.dtb_run_id }} root_partuuid=${{ inputs.root_partuuid }} profile=${{ inputs.profile }} esp_size_mib=${{ inputs.esp_size_mib }}" \
+            --repo "$GITHUB_REPOSITORY"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
