@@ -29,7 +29,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 240
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space
@@ -101,3 +101,11 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 14
+      - name: Publish to Release (gh-proxy friendly)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="kernel-side-$(date -u +%Y%m%d%H%M%S)"
+          tar -C out -czf "kernel-side-$TAG.tar.gz" .
+          gh release create "$TAG" "kernel-side-$TAG.tar.gz" --title "W202DS kernel-side ($TAG)" --notes "profile=${{ inputs.kernel_profile }} runner=${{ inputs.runner }} ref=${{ inputs.reimuks_ref }}"
+          echo "::notice::Release tag $TAG"
