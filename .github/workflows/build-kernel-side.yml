@@ -1,0 +1,103 @@
+name: build-kernel-side
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner: ubuntu-24.04-arm (native) or ubuntu-24.04 (x64 cross)"
+        type: choice
+        default: ubuntu-24.04-arm
+        options:
+          - ubuntu-24.04-arm
+          - ubuntu-24.04
+      kernel_profile:
+        description: "Kernel profile"
+        type: choice
+        default: desktop
+        options:
+          - desktop
+          - server
+          - debug
+      reimuks_ref:
+        description: "reimuks ref/commit (blank = default branch)"
+        type: string
+        default: ""
+concurrency:
+  group: build-kernel-side-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  kernel-side:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+      - name: Install base deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            bc bison flex libssl-dev libelf-dev device-tree-compiler kmod \
+            cpio gzip xz-utils zstd lz4 rsync
+      - name: Install cross deps (x64 only)
+        if: ${{ inputs.runner == 'ubuntu-24.04' }}
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+      - name: Clone reimuks + kernel/boot submodules
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          if [ -n "${{ inputs.reimuks_ref }}" ]; then git checkout "${{ inputs.reimuks_ref }}" 2>/dev/null || echo "WARN: ref not found, using default"; fi
+          git submodule update --init --depth=1 devices/w202ds/kernel
+          git -C devices/w202ds/kernel submodule update --init --depth=1 kernel Devices/drm/source/baseline/common Devices/drm/pj4edk-boot-display/common || true
+          git submodule update --init --depth=1 devices/w202ds/boot || true
+      - name: Provision boot tools (x64 cross only)
+        if: ${{ inputs.runner == 'ubuntu-24.04' }}
+        working-directory: reimuks
+        run: |
+          mkdir -p build/compiler/root
+          python3 scripts/prepare_boot_tools.py
+      - name: Build kernel + initramfs (ONE kernel)
+        working-directory: reimuks
+        run: |
+          set -a; [ -f build/boot-tools/env.sh ] && . build/boot-tools/env.sh; set +a
+          python3 reimuks.py --board w202ds --target kernel initramfs --kernel-profile "${{ inputs.kernel_profile }}" --jobs "$(nproc)"
+      - name: Collect kernel-side outputs
+        run: |
+          set -eux
+          IMAGE=$(find reimuks/devices/w202ds/kernel/output -type f -name Image | head -1)
+          [ -n "$IMAGE" ] || { echo "::error::kernel Image not produced"; exit 1; }
+          KROOT=$(dirname "$IMAGE")
+          REL=$(python3 -c "import json,os;m=os.path.join('$KROOT','manifest.json');print(json.load(open(m))['release'] if os.path.isfile(m) else os.listdir(os.path.join('$KROOT','modules'))[0])")
+          INITRD=$(find reimuks -type f -name 'initramfs-arm64.cpio.lz4' | head -1)
+          [ -n "$INITRD" ] || { echo "::error::initramfs not produced"; exit 1; }
+          DTS=$(find reimuks -type f -name 'w202ds-server.dts' | head -1 || true)
+          if [ -z "$DTS" ]; then
+            git clone --depth=1 --branch 6.18.35 https://github.com/Yeamika/w202ds-linux.git ws 2>/dev/null || true
+            DTS=$(find ws/devicetree -type f -name 'w202ds-server.dts' | head -1 || true)
+          fi
+          mkdir -p out
+          cp "$IMAGE" out/Image
+          [ -f "$KROOT/config" ] && cp "$KROOT/config" out/config || true
+          tar -C "$KROOT/modules" -czf "out/modules-$REL.tar.gz" "$REL"
+          cp "$INITRD" out/initramfs-arm64.cpio.lz4
+          if [ -n "$DTS" ]; then dtc -I dts -O dtb -o out/w202ds-server.dtb "$DTS"; fi
+          { echo "kernel_release=$REL"; echo "image_sha256=$(sha256sum out/Image | cut -d' ' -f1)"; echo "modules=modules-$REL.tar.gz"; echo "initramfs_sha256=$(sha256sum out/initramfs-arm64.cpio.lz4 | cut -d' ' -f1)"; } | tee out/consistency.txt
+          ls -lh out
+      - name: Upload kernel-side artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: w202ds-kernel-side
+          path: out/
+          if-no-files-found: error
+          retention-days: 14

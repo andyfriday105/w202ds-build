@@ -43,3 +43,16 @@ bash tools/build-coherent-arm64.sh
 - `reimuks/scripts/pack.py` enforces Image sha / modules release name / vermagic==release / CONFIG_RD_LZ4 during kernel+initramfs import - mismatches abort.
 - PARTUUID is only known after partitioning your device; pass the real one.
 - After building, flash: `boot_b/uboot` per your bootloader, `esp.img`->ESP(FAT32), `rootfs.ext4`->linux partition.
+## Option A: compile on the PUBLIC repo (GPL kernel-side), assemble locally
+Public repo has workflow `build-kernel-side` (`.github/workflows/build-kernel-side.yml`):
+compiles ONE kernel (Image + modules + initramfs + dtb) on a native arm64 runner
+(`ubuntu-24.04-arm`) or x64 cross (`ubuntu-24.04`). It publishes GPL-only outputs, NO vendor firmware.
+Then assemble locally with your rootfs + loader + real PARTUUID (no kernel compile):
+```
+PREBUILT_DIR=./kernel-side   # unzip artifact 'w202ds-kernel-side' (Image, config, modules-*.tar.gz, initramfs, dtb)
+REIMUKS=./reimuks ROOTFS_TAR=./rootfs.tar.gz \
+LOADER=./ESP/EFI/DebianServer/bootaa64.efi \
+ROOT_PARTUUID=$(blkid -s PARTUUID -o value /dev/block/by-name/rootfs) \
+bash tools/assemble-from-prebuilt.sh
+```
+Outputs: `rootfs.ext4`, `esp.img`, `consistency.txt`. The rootfs (with vendor firmware) stays private/never published.
